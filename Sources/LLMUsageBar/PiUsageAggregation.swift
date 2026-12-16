@@ -503,6 +503,9 @@ enum PiUsageAggregation {
             )
         }
         .sorted { lhs, rhs in
+            if lhs.totalTokens != rhs.totalTokens {
+                return lhs.totalTokens > rhs.totalTokens
+            }
             if lhs.totalCostUSD != rhs.totalCostUSD {
                 return lhs.totalCostUSD > rhs.totalCostUSD
             }

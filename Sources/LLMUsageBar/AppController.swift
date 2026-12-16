@@ -611,7 +611,13 @@ final class AppController: NSObject, NSApplicationDelegate {
         let lastNinetyDays = PiUsageAggregation.summary(rows: pi.rows, window: .lastNinetyDays, now: now, calendar: calendar)
 
         menu.addItem(self.disabledItem("All-time: \(Formatting.compactNumber(pi.sessionCount)) files • \(Formatting.compactNumber(PiUsageAggregation.requestCount(rows: pi.rows))) requests"))
-        menu.addItem(self.disabledItem("Dir: \(Formatting.abbreviatedPath(pi.sessionsDirectory))"))
+        menu.addItem(self.disabledItem("Local: \(Formatting.abbreviatedPath(pi.sessionsDirectory))"))
+        if pi.archiveDirectoryCount > 0 {
+            menu.addItem(self.disabledItem("Archive directories configured: \(pi.archiveDirectoryCount)"))
+        }
+        if !pi.sourceWarnings.isEmpty {
+            menu.addItem(self.disabledItem("Pi totals may be incomplete (see Errors)"))
+        }
         let chartDatasets = PiUsageAggregation.chartDatasets(
             rows: pi.rows,
             now: now,
@@ -647,7 +653,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             now: now,
             calendar: calendar)
         menu.addItem(self.groupSubmenuItem(
-            title: "Top models (7d)",
+            title: "Top models by tokens (7d)",
             groups: topModels,
             transformLabel: { $0 }
         ))
@@ -658,7 +664,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             now: now,
             calendar: calendar)
         menu.addItem(self.groupSubmenuItem(
-            title: "Top providers (30d)",
+            title: "Top providers by tokens (30d)",
             groups: topProviders,
             transformLabel: { $0 }
         ))
@@ -669,7 +675,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             now: now,
             calendar: calendar)
         menu.addItem(self.groupSubmenuItem(
-            title: "Top projects (30d)",
+            title: "Top projects by tokens (30d)",
             groups: topProjects,
             transformLabel: { Formatting.abbreviatedPath($0) }
         ))

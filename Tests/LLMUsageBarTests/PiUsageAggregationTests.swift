@@ -113,6 +113,16 @@ final class PiUsageAggregationTests: XCTestCase {
         XCTAssertEqual(PiUsageAggregation.requestCount(rows: rows), Int.max)
     }
 
+    func testTopModelsRankZeroCostUsageByTokens() throws {
+        let calendar = self.calendar(timeZoneSecondsFromGMT: 0)
+        let now = try self.date("2026-09-07T12:00:00Z")
+        let groups = PiUsageAggregation.groupByModel(
+            rows: [self.row(at: now, input: 1, model: "priced"),
+                   self.row(at: now, input: 10, model: "unpriced", cost: 0)],
+            window: .today, now: now, calendar: calendar)
+        XCTAssertEqual(groups.map(\.label), ["unpriced", "priced"])
+    }
+
     func testDailyTokenUsageReturnsNinetyBucketsWithZeroDaysAndAllTokenComponents() throws {
         let calendar = self.calendar(timeZoneSecondsFromGMT: 0)
         let now = try self.date("2026-09-07T12:00:00Z")
@@ -424,7 +434,9 @@ final class PiUsageAggregationTests: XCTestCase {
         cacheRead: Int = 0,
         cacheWrite: Int = 0,
         totalTokens: Int? = nil,
-        requestCount: Int = 1
+        requestCount: Int = 1,
+        model: String = "model",
+        cost: Double = 1
     ) -> PiUsageRow {
         PiUsageRow(
             timeCreated: date,
@@ -432,13 +444,13 @@ final class PiUsageAggregationTests: XCTestCase {
             sessionID: "session",
             cwd: "/tmp/project",
             provider: "provider",
-            model: "model",
+            model: model,
             inputTokens: input,
             outputTokens: output,
             cacheReadTokens: cacheRead,
             cacheWriteTokens: cacheWrite,
             totalTokens: totalTokens ?? input + output + cacheRead + cacheWrite,
-            costUSD: 1,
+            costUSD: cost,
             requestCount: requestCount)
     }
 

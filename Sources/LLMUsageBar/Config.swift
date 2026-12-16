@@ -72,6 +72,7 @@ struct AppConfig: Codable, Equatable, Sendable {
     var openCodeCookieHeader: String?
     var piEnabled: Bool
     var piSessionsDirectory: String?
+    var piArchiveDirectories: [String]
     var piDeduplicateForkHistory: Bool
     var autoRedeemExpiringCodexResets: Bool
     var codexManagedAccounts: [CodexManagedAccountProfile]
@@ -111,6 +112,7 @@ struct AppConfig: Codable, Equatable, Sendable {
         openCodeCookieHeader: String?,
         piEnabled: Bool,
         piSessionsDirectory: String?,
+        piArchiveDirectories: [String] = [],
         piDeduplicateForkHistory: Bool,
         autoRedeemExpiringCodexResets: Bool,
         codexManagedAccounts: [CodexManagedAccountProfile] = [],
@@ -127,6 +129,7 @@ struct AppConfig: Codable, Equatable, Sendable {
         self.openCodeWorkspaceID = openCodeWorkspaceID
         self.piEnabled = piEnabled
         self.piSessionsDirectory = piSessionsDirectory
+        self.piArchiveDirectories = piArchiveDirectories
         self.openCodeCookieHeader = openCodeCookieHeader
         self.piDeduplicateForkHistory = piDeduplicateForkHistory
         self.autoRedeemExpiringCodexResets = autoRedeemExpiringCodexResets
@@ -147,6 +150,7 @@ struct AppConfig: Codable, Equatable, Sendable {
         case openCodeCookieHeader
         case piEnabled
         case piSessionsDirectory
+        case piArchiveDirectories
         case piDeduplicateForkHistory
         case autoRedeemExpiringCodexResets
         case codexManagedAccounts
@@ -169,6 +173,15 @@ struct AppConfig: Codable, Equatable, Sendable {
         self.openCodeCookieHeader = try container.decodeIfPresent(String.self, forKey: .openCodeCookieHeader)
         self.piEnabled = try container.decodeIfPresent(Bool.self, forKey: .piEnabled) ?? defaults.piEnabled
         self.piSessionsDirectory = try container.decodeIfPresent(String.self, forKey: .piSessionsDirectory)
+        // This is an optional input; a malformed archive setting must not erase
+        // the rest of the app's effective configuration.
+        if let paths = try? container.decode([String].self, forKey: .piArchiveDirectories) {
+            self.piArchiveDirectories = paths
+        } else if let path = try? container.decode(String.self, forKey: .piArchiveDirectories) {
+            self.piArchiveDirectories = [path]
+        } else {
+            self.piArchiveDirectories = []
+        }
         self.piDeduplicateForkHistory = try container.decodeIfPresent(Bool.self, forKey: .piDeduplicateForkHistory) ?? defaults.piDeduplicateForkHistory
         self.autoRedeemExpiringCodexResets = try container.decodeIfPresent(Bool.self, forKey: .autoRedeemExpiringCodexResets) ?? defaults.autoRedeemExpiringCodexResets
         self.codexManagedAccounts = try container.decodeIfPresent([CodexManagedAccountProfile].self, forKey: .codexManagedAccounts) ?? defaults.codexManagedAccounts

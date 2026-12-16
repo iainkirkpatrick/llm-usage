@@ -421,6 +421,75 @@ final class PiSessionsFetcherTests: XCTestCase {
         XCTAssertEqual(deleted.sessionCount, 0)
     }
 
+    func testArchivesUseMostCompleteSessionCopyAndKeepLocalAndRemoteOnlyHistory() throws {
+        let fixture = try self.makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let archive = fixture.root.appendingPathComponent("archive", isDirectory: true)
+        try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true)
+        let start = "2026-09-07T10:00:00Z"
+        let first = self.assistantMessage(id: "first", timestamp: start, input: 10, output: 0, cost: 0)
+        let second = self.assistantMessage(id: "second", timestamp: start, input: 20, output: 0, cost: 0)
+        let shared = self.header(id: "shared", cwd: "/tmp/shared", timestamp: start)
+        let localCopy = fixture.sessions.appendingPathComponent("shared.jsonl")
+        let archiveCopy = archive.appendingPathComponent("renamed.jsonl")
+        try self.writeJSONLines([shared, first, second], at: archiveCopy)
+        try self.writeJSONLines([shared, first], at: localCopy)
+        try self.writeJSONLines([
+            self.header(id: "local-only", cwd: "/tmp/local", timestamp: start), first,
+        ], at: fixture.sessions.appendingPathComponent("other.jsonl"))
+        try self.writeJSONLines([
+            self.header(id: "archive-only", cwd: "/tmp/archive", timestamp: start), first,
+        ], at: archive.appendingPathComponent("other.jsonl"))
+
+        let fetcher = PiSessionsFetcher()
+        func fetch() throws -> PiSnapshot {
+            try fetcher.fetch(sessionsDirectory: fixture.sessions.path,
+                archiveDirectories: [archive.path, archive.path], deduplicateForkHistory: true)
+        }
+        let initial = try fetch()
+        XCTAssertEqual(initial.sessionCount, 3)
+        XCTAssertEqual(initial.archiveDirectoryCount, 1)
+        XCTAssertTrue(initial.sourceWarnings.isEmpty)
+        XCTAssertEqual(initial.rows.filter { $0.sessionID == "shared" }.map { URL(fileURLWithPath: $0.sessionFile).lastPathComponent },
+                       ["renamed.jsonl", "renamed.jsonl"])
+        XCTAssertEqual(initial.rows.reduce(0) { $0 + $1.inputTokens }, 50)
+
+        let third = self.assistantMessage(id: "third", timestamp: start, input: 30, output: 0, cost: 0)
+        try self.writeJSONLines([shared, first, second, third], at: localCopy)
+        let updated = try fetch()
+        XCTAssertEqual(updated.sessionCount, 3)
+        XCTAssertEqual(updated.rows.filter { $0.sessionID == "shared" }.map { URL(fileURLWithPath: $0.sessionFile).lastPathComponent },
+                       ["shared.jsonl", "shared.jsonl", "shared.jsonl"])
+        XCTAssertEqual(updated.rows.reduce(0) { $0 + $1.inputTokens }, 80)
+
+        // Even a newer, much larger archive with a malformed record should not
+        // replace the readable, more complete local copy.
+        let partial = try [shared, first, second].map(self.jsonLine).joined(separator: "\n")
+        try (partial + "\n{" + String(repeating: "x", count: 4096)).write(
+            to: archiveCopy, atomically: true, encoding: .utf8)
+        XCTAssertEqual(try fetch().rows.reduce(0) { $0 + $1.inputTokens }, 80)
+
+        try FileManager.default.removeItem(at: localCopy)
+        XCTAssertEqual(try fetch().rows.reduce(0) { $0 + $1.inputTokens }, 50)
+    }
+
+    func testMissingArchiveReportsIncompleteTotalsWithoutHidingLocalUsage() throws {
+        let fixture = try self.makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let missing = fixture.root.appendingPathComponent("offline-archive").path
+        let start = "2026-09-07T10:00:00Z"
+        try self.writeJSONLines([
+            self.header(id: "local", cwd: "/tmp/local", timestamp: start),
+            self.assistantMessage(id: "first", timestamp: start, input: 10, output: 0, cost: 0),
+        ], at: fixture.sessions.appendingPathComponent("session.jsonl"))
+
+        let snapshot = try PiSessionsFetcher().fetch(sessionsDirectory: fixture.sessions.path,
+            archiveDirectories: [missing], deduplicateForkHistory: true)
+        XCTAssertEqual(snapshot.rows.first?.inputTokens, 10)
+        XCTAssertEqual(snapshot.sourceWarnings.count, 1)
+        XCTAssertTrue(snapshot.sourceWarnings.first?.contains("offline-archive") == true)
+    }
+
     func testCacheRespectsChangedForkDeduplicationFlag() throws {
         let fixture = try self.makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.root) }

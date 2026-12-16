@@ -105,6 +105,7 @@ Example:
   "openCodeCookieHeader" : null,
   "openCodeEnabled" : true,
   "openCodeWorkspaceID" : null,
+  "piArchiveDirectories" : [],
   "piDeduplicateForkHistory" : true,
   "piEnabled" : true,
   "piSessionsDirectory" : null,
@@ -189,7 +190,7 @@ The Claude Code `/usage` source is now integrated into menu-bar polling as an ex
 
 ### Pi setup
 
-Pi support reads local session files directly.
+Pi reads session JSONL directly. By default, the totals and chart cover only the sessions still on this Mac. If Pi sessions are pruned after seven days, longer windows will undercount unless you add an archive.
 
 Defaults:
 
@@ -203,6 +204,41 @@ Menu settings:
 - **Set Pi sessions directory…**
 - **Clear Pi sessions directory**
 
+#### Cross-machine history
+
+Add directories containing archived Pi sessions to `piArchiveDirectories` in `~/.llm-usage-bar/config.json`, then relaunch the app. Leave `piSessionsDirectory` unchanged to keep collecting sessions that haven't uploaded from this Mac yet. For example:
+
+```json
+"piArchiveDirectories": [
+  "~/.llm-usage-bar/pi-archive/mba",
+  "~/.llm-usage-bar/pi-archive/macbookair"
+]
+```
+
+Use a mounted archive or a private, regularly updated local mirror. For example, to populate the mirror above from an existing tailnet archive:
+
+```bash
+(
+  set -e
+  umask 077
+  mirror="$HOME/.llm-usage-bar/pi-archive"
+  mkdir -p "$mirror"
+  staging=$(mktemp -d "$mirror/.incoming.XXXXXX")
+  trap 'rm -rf "$staging"' EXIT
+  for host in mba macbookair; do
+    destination="$mirror/$host"
+    target="$destination"
+    if [ ! -d "$destination" ]; then target="$staging/$host"; fi
+    rsync -rt -e 'ssh -o BatchMode=yes -o ConnectTimeout=10' \
+      "smart-tv-pi:/mnt/ssd/iainkirkpatrick/pi-session-archive/hosts/$host/sessions/" \
+      "$target/"
+    if [ "$target" != "$destination" ]; then mv "$target" "$destination"; fi
+  done
+)
+```
+
+Repeat the sync on each Mac that uses the mirror. This copies full session logs, not just token counts, and the first sync and scan can be sizable. If you also mirror a legacy `MacbookAir` folder, give it a distinct destination name such as `macbookair-legacy` on case-insensitive disks. The app doesn't sync, upload, or check mirror freshness: activity from another Mac is only as current as its archive upload and the local mirror. Unreadable archive sources are flagged and readable sources still contribute. Copies with the same Pi session ID count once, preferring the copy with the most readable usage rows, then the larger and newer copy.
+
 Notes:
 
 - The Pi menu keeps four summary cards for today, the last 7d, the last 30d, and the last 90d, followed by a compact range-selectable token bar chart. Its 90d/6m/1y/All selector is interactive while the menu stays open. Choose 90d or 6m for local-calendar daily buckets, 1y for contiguous local-calendar seven-day buckets, or All for weekly buckets through 104 buckets (roughly two years) and calendar-month buckets for older history (the first/last month can be a partial range so the chart starts at the earliest eligible local day and ends today). Fixed-range charts and All use zero-filled buckets, exclude rows newer than the refresh time, and saturate negative/overflowing token sums. Hover a bucket while the menu is open to highlight it and inspect its exact local date (daily) or inclusive date range (weekly/monthly) and locale-formatted token count, including zero-token buckets.
@@ -210,7 +246,7 @@ Notes:
 - Incomplete subagent runs or results without usable usage are omitted. Pi does not read `telemetry/events.jsonl`; the persisted parent-session summary is the canonical subagent source and avoids counting a completed run twice.
 - A managed Codex account handed off to Pi is also the source used for the app's Codex usage refresh; it is not read from the inactive managed home.
 - Fork dedupe avoids double-counting copied history in forked session files by ignoring entries older than the fork session header timestamp.
-- If a model/provider had missing pricing metadata when a session was recorded, some rows may appear as zero-cost.
+- Top models, providers, and projects are ranked by tokens. The displayed cost is the amount recorded in the logs; some providers record zero even when they report usage.
 
 ### OpenCode Go setup
 

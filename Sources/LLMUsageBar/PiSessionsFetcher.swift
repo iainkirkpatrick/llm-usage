@@ -19,6 +19,7 @@ struct PiSessionsFetcher: Sendable {
     }
 
     private struct ParsedSession: Sendable {
+        let sessionID: String?
         let rows: [ParsedUsageRow]
         let isFork: Bool
     }
@@ -34,6 +35,11 @@ struct PiSessionsFetcher: Sendable {
     private struct CachedFile {
         let identity: FileIdentity
         let parsed: ParsedSession
+    }
+
+    private enum SessionKey: Hashable {
+        case id(String)
+        case path(String)
     }
 
     private final class SessionCache: @unchecked Sendable {
@@ -54,12 +60,9 @@ struct PiSessionsFetcher: Sendable {
             self.lock.unlock()
         }
 
-        func removeMissingFiles(in directory: URL, presentPaths: Set<String>) {
-            let prefix = directory.path.hasSuffix("/") ? directory.path : directory.path + "/"
+        func removeMissingFiles(presentPaths: Set<String>) {
             self.lock.lock()
-            self.files = self.files.filter { path, _ in
-                !path.hasPrefix(prefix) || presentPaths.contains(path)
-            }
+            self.files = self.files.filter { presentPaths.contains($0.key) }
             self.lock.unlock()
         }
     }
@@ -68,25 +71,42 @@ struct PiSessionsFetcher: Sendable {
     private let defaultSessionsDirectory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".pi/agent/sessions", isDirectory: true)
 
-    func fetch(sessionsDirectory: String?, deduplicateForkHistory: Bool) throws -> PiSnapshot {
-        let directoryURL = self.resolveSessionsDirectory(sessionsDirectory)
-        let exists = FileManager.default.fileExists(atPath: directoryURL.path)
+    func fetch(
+        sessionsDirectory: String?, archiveDirectories: [String] = [], deduplicateForkHistory: Bool
+    ) throws -> PiSnapshot {
+        let local = self.resolveSessionsDirectory(sessionsDirectory)
+        let archives = archiveDirectories
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map { self.resolveSessionsDirectory($0) }
+        var scannedRoots = Set<String>()
+        var scannedPaths = Set<String>()
+        var sourceWarnings: [String] = []
+        var selected: [SessionKey: CachedFile] = [:]
 
-        var files: [URL] = []
-        var rows: [PiUsageRow] = []
-        var forkedSessionCount = 0
-        var zeroCostRowCount = 0
-        var seenSubagentIdentities = Set<String>()
+        for (index, directory) in ([local] + archives).enumerated() {
+            guard scannedRoots.insert(directory.path).inserted else { continue }
+            // Pi may not have created its default directory yet. Archive roots, by contrast,
+            // are explicitly configured and a missing one means the totals may be incomplete.
+            if index == 0, sessionsDirectory == nil,
+               !FileManager.default.fileExists(atPath: directory.path) { continue }
 
-        if exists {
-            files = try self.sessionFiles(at: directoryURL)
-            let presentPaths = Set(files.map(\.path))
-            self.cache.removeMissingFiles(in: directoryURL, presentPaths: presentPaths)
-            for fileURL in files {
+            let listing: (files: [URL], incomplete: Bool)
+            do {
+                listing = try self.sessionFiles(at: directory)
+            } catch {
+                if index == 0, archives.isEmpty { throw error }
+                sourceWarnings.append(error.localizedDescription)
+                continue
+            }
+            var incomplete = listing.incomplete
+            for fileURL in listing.files {
+                guard scannedPaths.insert(fileURL.path).inserted else { continue }
                 guard let identity = self.fileIdentity(
                     for: fileURL,
                     deduplicateForkHistory: deduplicateForkHistory)
                 else {
+                    incomplete = true
                     continue
                 }
 
@@ -98,6 +118,7 @@ struct PiSessionsFetcher: Sendable {
                         fileURL,
                         deduplicateForkHistory: deduplicateForkHistory)
                     else {
+                        incomplete = true
                         continue
                     }
                     parsed = fresh
@@ -106,33 +127,47 @@ struct PiSessionsFetcher: Sendable {
                     }
                 }
 
-                if parsed.isFork {
-                    forkedSessionCount += 1
+                let key = parsed.sessionID.map(SessionKey.id) ?? .path(fileURL.path)
+                // Prefer the copy with more readable usage, even if a truncated copy is newer
+                // or a malformed record makes it larger. Keep local first on an exact tie.
+                if let current = selected[key],
+                   (current.parsed.rows.count, current.identity.size, current.identity.modificationDate) >=
+                   (parsed.rows.count, identity.size, identity.modificationDate)
+                {
+                    continue
                 }
+                selected[key] = CachedFile(identity: identity, parsed: parsed)
+            }
+            if incomplete {
+                sourceWarnings.append("Some Pi session files could not be read in \(directory.path)")
+            }
+        }
+        self.cache.removeMissingFiles(presentPaths: scannedPaths)
 
-                for parsedRow in parsed.rows {
-                    if let identity = parsedRow.subagentIdentity,
-                       !seenSubagentIdentities.insert(identity).inserted
-                    {
-                        // Forks and copied session files can contain the same completed
-                        // subagent result. Keep one logical result even when the copied entry
-                        // is not old enough for the timestamp-based fork filter to remove it.
-                        continue
-                    }
-                    rows.append(parsedRow.row)
-                    if parsedRow.row.totalTokens > 0 && parsedRow.row.costUSD == 0 {
-                        zeroCostRowCount += 1
-                    }
+        var rows: [PiUsageRow] = []
+        var forkedSessionCount = 0
+        var zeroCostRowCount = 0
+        var seenSubagentIdentities = Set<String>()
+        for file in selected.values.sorted(by: { $0.identity.path < $1.identity.path }) {
+            if file.parsed.isFork { forkedSessionCount += 1 }
+            for parsedRow in file.parsed.rows {
+                // Copied fork history can contain the same completed subagent result.
+                if let identity = parsedRow.subagentIdentity,
+                   !seenSubagentIdentities.insert(identity).inserted { continue }
+                rows.append(parsedRow.row)
+                if parsedRow.row.totalTokens > 0 && parsedRow.row.costUSD == 0 {
+                    zeroCostRowCount += 1
                 }
             }
         }
-
         rows.sort { $0.timeCreated > $1.timeCreated }
 
         return PiSnapshot(
-            sessionsDirectory: directoryURL.path,
+            sessionsDirectory: local.path,
+            archiveDirectoryCount: scannedRoots.subtracting([local.path]).count,
+            sourceWarnings: sourceWarnings,
             rows: rows,
-            sessionCount: files.count,
+            sessionCount: selected.count,
             forkedSessionCount: forkedSessionCount,
             zeroCostRowCount: zeroCostRowCount,
             updatedAt: Date()
@@ -164,24 +199,36 @@ struct PiSessionsFetcher: Sendable {
         return URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
     }
 
-    private func sessionFiles(at directoryURL: URL) throws -> [URL] {
-        guard let enumerator = FileManager.default.enumerator(
-            at: directoryURL,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else {
+    private func sessionFiles(at directoryURL: URL) throws -> (files: [URL], incomplete: Bool) {
+        var isDirectory: ObjCBool = false
+        var incomplete = false
+        guard FileManager.default.fileExists(atPath: directoryURL.path, isDirectory: &isDirectory),
+              isDirectory.boolValue,
+              let enumerator = FileManager.default.enumerator(
+                at: directoryURL,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles],
+                errorHandler: { _, _ in
+                    incomplete = true
+                    return true
+                })
+        else {
             throw PiSessionsError.unreadableDirectory(directoryURL.path)
         }
 
         var files: [URL] = []
         for case let fileURL as URL in enumerator {
-            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey])
-            guard values?.isRegularFile == true else { continue }
             guard fileURL.pathExtension.lowercased() == "jsonl" else { continue }
-            files.append(fileURL)
+            do {
+                if try fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true {
+                    files.append(fileURL)
+                }
+            } catch {
+                incomplete = true
+            }
         }
 
-        return files.sorted { $0.path < $1.path }
+        return (files.sorted { $0.path < $1.path }, incomplete)
     }
 
     private func parseSessionFile(_ fileURL: URL, deduplicateForkHistory: Bool) throws -> ParsedSession {
@@ -343,7 +390,7 @@ struct PiSessionsFetcher: Sendable {
             }
         }
 
-        return ParsedSession(rows: rows, isFork: isFork)
+        return ParsedSession(sessionID: sessionID, rows: rows, isFork: isFork)
     }
 
     private static func isIncompleteSubagentResult(_ result: [String: Any]) -> Bool {

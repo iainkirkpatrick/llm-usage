@@ -288,6 +288,8 @@ struct PiGroupSummary: Sendable {
 
 struct PiSnapshot: Sendable {
     let sessionsDirectory: String
+    let archiveDirectoryCount: Int
+    let sourceWarnings: [String]
     let rows: [PiUsageRow]
     let sessionCount: Int
     let forkedSessionCount: Int
