@@ -793,18 +793,23 @@ final class AppState {
                 let fetcher = self.piFetcher
                 let sessionsDirectory = self.config.piSessionsDirectory
                 let archiveDirectories = self.config.piArchiveDirectories
+                let localDeviceID = self.config.piLocalDeviceID
+                let archiveDeviceIDs = self.config.piArchiveDeviceIDs
                 let deduplicateForkHistory = self.config.piDeduplicateForkHistory
                 piResult = try await Task.detached(priority: .utility) {
                     try fetcher.fetch(
                         sessionsDirectory: sessionsDirectory,
                         archiveDirectories: archiveDirectories,
+                        localDeviceID: localDeviceID,
+                        archiveDeviceIDs: archiveDeviceIDs,
                         deduplicateForkHistory: deduplicateForkHistory)
                 }.value
                 for warning in piResult?.sourceWarnings ?? [] {
                     errors.append("Pi: \(warning)")
                     self.logError("Pi: \(warning)")
                 }
-                self.logInfo("Pi refresh succeeded: sessions=\(piResult?.sessionCount ?? 0) rows=\(piResult?.rows.count ?? 0)")
+                let labeledDevices = piResult?.deviceOptions.filter { $0 != .unattributed }.count ?? 0
+                self.logInfo("Pi refresh succeeded: sessions=\(piResult?.sessionCount ?? 0) rows=\(piResult?.rows.count ?? 0) labeledDevices=\(labeledDevices)")
             } catch {
                 let message = "Pi: \(error.localizedDescription)"
                 errors.append(message)

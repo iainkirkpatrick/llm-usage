@@ -73,6 +73,8 @@ struct AppConfig: Codable, Equatable, Sendable {
     var piEnabled: Bool
     var piSessionsDirectory: String?
     var piArchiveDirectories: [String]
+    var piLocalDeviceID: String?
+    var piArchiveDeviceIDs: [String: String]
     var piDeduplicateForkHistory: Bool
     var autoRedeemExpiringCodexResets: Bool
     var codexManagedAccounts: [CodexManagedAccountProfile]
@@ -113,6 +115,8 @@ struct AppConfig: Codable, Equatable, Sendable {
         piEnabled: Bool,
         piSessionsDirectory: String?,
         piArchiveDirectories: [String] = [],
+        piLocalDeviceID: String? = nil,
+        piArchiveDeviceIDs: [String: String] = [:],
         piDeduplicateForkHistory: Bool,
         autoRedeemExpiringCodexResets: Bool,
         codexManagedAccounts: [CodexManagedAccountProfile] = [],
@@ -130,12 +134,22 @@ struct AppConfig: Codable, Equatable, Sendable {
         self.piEnabled = piEnabled
         self.piSessionsDirectory = piSessionsDirectory
         self.piArchiveDirectories = piArchiveDirectories
+        self.piLocalDeviceID = piLocalDeviceID
+        self.piArchiveDeviceIDs = piArchiveDeviceIDs
         self.openCodeCookieHeader = openCodeCookieHeader
         self.piDeduplicateForkHistory = piDeduplicateForkHistory
         self.autoRedeemExpiringCodexResets = autoRedeemExpiringCodexResets
         self.codexManagedAccounts = codexManagedAccounts
         self.codexPrimaryAccountID = codexPrimaryAccountID
         self.codexPiHandoffAccountID = codexPiHandoffAccountID
+    }
+
+    private struct ArchiveDeviceLabel: Decodable {
+        let value: String?
+
+        init(from decoder: Decoder) throws {
+            self.value = try? decoder.singleValueContainer().decode(String.self)
+        }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -151,6 +165,8 @@ struct AppConfig: Codable, Equatable, Sendable {
         case piEnabled
         case piSessionsDirectory
         case piArchiveDirectories
+        case piLocalDeviceID
+        case piArchiveDeviceIDs
         case piDeduplicateForkHistory
         case autoRedeemExpiringCodexResets
         case codexManagedAccounts
@@ -182,6 +198,9 @@ struct AppConfig: Codable, Equatable, Sendable {
         } else {
             self.piArchiveDirectories = []
         }
+        self.piLocalDeviceID = try? container.decode(String.self, forKey: .piLocalDeviceID)
+        self.piArchiveDeviceIDs = (try? container.decode([String: ArchiveDeviceLabel].self,
+            forKey: .piArchiveDeviceIDs))?.compactMapValues(\.value) ?? [:]
         self.piDeduplicateForkHistory = try container.decodeIfPresent(Bool.self, forKey: .piDeduplicateForkHistory) ?? defaults.piDeduplicateForkHistory
         self.autoRedeemExpiringCodexResets = try container.decodeIfPresent(Bool.self, forKey: .autoRedeemExpiringCodexResets) ?? defaults.autoRedeemExpiringCodexResets
         self.codexManagedAccounts = try container.decodeIfPresent([CodexManagedAccountProfile].self, forKey: .codexManagedAccounts) ?? defaults.codexManagedAccounts

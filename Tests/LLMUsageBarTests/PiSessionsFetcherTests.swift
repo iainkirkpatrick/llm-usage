@@ -473,6 +473,77 @@ final class PiSessionsFetcherTests: XCTestCase {
         XCTAssertEqual(try fetch().rows.reduce(0) { $0 + $1.inputTokens }, 50)
     }
 
+    func testDeviceScopesPartitionHistoryWithoutAssigningSharedCopiesToEitherMac() throws {
+        let fixture = try self.makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let archive = fixture.root.appendingPathComponent("archive")
+        let mba = archive.appendingPathComponent("mba")
+        let air = archive.appendingPathComponent("air")
+        let legacy = archive.appendingPathComponent("air-legacy")
+        let unlabeled = archive.appendingPathComponent("unlabeled")
+        for root in [mba, air, legacy, unlabeled] {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        }
+        let start = "2026-09-07T10:00:00Z"
+        func save(_ id: String, in root: URL, tokens: [Int], fork: Bool = false) throws {
+            let header = self.header(id: id, cwd: "/tmp/project", timestamp: start,
+                parentSession: fork ? "parent" : nil)
+            let messages = tokens.enumerated().map { index, input in
+                self.assistantMessage(id: "\(id)-\(index)", timestamp: start, input: input, output: 0, cost: 0)
+            }
+            try self.writeJSONLines([header] + messages, at: root.appendingPathComponent(id + ".jsonl"))
+        }
+        try save("on-mba", in: fixture.sessions, tokens: [1, 2])
+        try save("on-mba", in: mba, tokens: [1])
+        try save("on-air", in: air, tokens: [10, 20], fork: true)
+        try save("on-air", in: legacy, tokens: [10], fork: true)
+        try save("shared", in: air, tokens: [100])
+        try save("shared", in: mba, tokens: [100, 200])
+        try save("unlabeled", in: unlabeled, tokens: [1000])
+
+        let snapshot = try PiSessionsFetcher().fetch(
+            sessionsDirectory: fixture.sessions.path,
+            archiveDirectories: [mba.path, air.path, legacy.path, unlabeled.path],
+            localDeviceID: " mba ",
+            archiveDeviceIDs: [mba.path: "mba", air.path: "macbookair", legacy.path: "macbookair"],
+            deduplicateForkHistory: true)
+        XCTAssertEqual(snapshot.deviceOptions, [.named("macbookair"), .named("mba"), .unattributed])
+        let all = snapshot.usage(for: nil)
+        let local = snapshot.usage(for: .named("mba"))
+        let remote = snapshot.usage(for: .named("macbookair"))
+        let unknown = snapshot.usage(for: .unattributed)
+        XCTAssertEqual([local.sessionCount, remote.sessionCount, unknown.sessionCount], [1, 1, 2])
+        XCTAssertEqual([local.forkedSessionCount, remote.forkedSessionCount, unknown.forkedSessionCount], [0, 1, 0])
+        let totals = [local, remote, unknown].map { $0.rows.reduce(0) { $0 + $1.inputTokens } }
+        XCTAssertEqual(totals, [3, 30, 1300])
+        XCTAssertEqual(all.rows.reduce(0) { $0 + $1.inputTokens }, totals.reduce(0, +))
+        XCTAssertEqual(all.sessionCount, local.sessionCount + remote.sessionCount + unknown.sessionCount)
+    }
+
+    func testCrossDeviceCopiedSubagentUsageRemainsCombinedButUnattributed() throws {
+        let fixture = try self.makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let remote = fixture.root.appendingPathComponent("remote")
+        try FileManager.default.createDirectory(at: remote, withIntermediateDirectories: true)
+        let message = self.subagentMessage(id: "run", timestamp: "2026-09-07T10:01:00Z",
+            results: [self.result(model: "model", input: 12, output: 0, cost: 0, runID: "shared-run")])
+        try self.writeJSONLines([
+            self.header(id: "original", cwd: "/tmp/project", timestamp: "2026-09-07T10:00:00Z"), message,
+        ], at: fixture.sessions.appendingPathComponent("original.jsonl"))
+        try self.writeJSONLines([
+            self.header(id: "fork", cwd: "/tmp/project", timestamp: "2026-09-07T10:02:00Z",
+                parentSession: "original"), message,
+        ], at: remote.appendingPathComponent("fork.jsonl"))
+
+        let snapshot = try PiSessionsFetcher().fetch(sessionsDirectory: fixture.sessions.path,
+            archiveDirectories: [remote.path], localDeviceID: "mba", archiveDeviceIDs: [remote.path: "air"],
+            deduplicateForkHistory: false)
+        XCTAssertEqual(snapshot.usage(for: nil).rows.map(\.totalTokens), [12])
+        XCTAssertEqual(snapshot.usage(for: .unattributed).rows.map(\.totalTokens), [12])
+        XCTAssertTrue(snapshot.usage(for: .named("mba")).rows.isEmpty)
+        XCTAssertTrue(snapshot.usage(for: .named("air")).rows.isEmpty)
+    }
+
     func testMissingArchiveReportsIncompleteTotalsWithoutHidingLocalUsage() throws {
         let fixture = try self.makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.root) }

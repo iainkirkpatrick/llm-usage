@@ -106,8 +106,10 @@ Example:
   "openCodeEnabled" : true,
   "openCodeWorkspaceID" : null,
   "piArchiveDirectories" : [],
+  "piArchiveDeviceIDs" : {},
   "piDeduplicateForkHistory" : true,
   "piEnabled" : true,
+  "piLocalDeviceID" : null,
   "piSessionsDirectory" : null,
   "refreshIntervalSeconds" : 300
 }
@@ -238,6 +240,20 @@ Use a mounted archive or a private, regularly updated local mirror. For example,
 ```
 
 Repeat the sync on each Mac that uses the mirror. This copies full session logs, not just token counts, and the first sync and scan can be sizable. If you also mirror a legacy `MacbookAir` folder, give it a distinct destination name such as `macbookair-legacy` on case-insensitive disks. The app doesn't sync, upload, or check mirror freshness: activity from another Mac is only as current as its archive upload and the local mirror. Unreadable archive sources are flagged and readable sources still contribute. Copies with the same Pi session ID count once, preferring the copy with the most readable usage rows, then the larger and newer copy.
+
+#### Per-Mac Pi usage
+
+Label the local sessions and archive directories to enable the Pi **Device** menu. Start with the archive directories above, then add these keys to the same config file:
+
+```json
+"piLocalDeviceID": "mba",
+"piArchiveDeviceIDs": {
+  "~/.llm-usage-bar/pi-archive/mba": "mba",
+  "~/.llm-usage-bar/pi-archive/macbookair": "macbookair"
+}
+```
+
+On the other Mac, set `piLocalDeviceID` to `macbookair`. Use the same label for any additional archive from that same Mac: if `piArchiveDirectories` includes `~/.llm-usage-bar/pi-archive/macbookair-legacy`, add `"~/.llm-usage-bar/pi-archive/macbookair-legacy": "macbookair"` to `piArchiveDeviceIDs`. Map keys must match directories listed in `piArchiveDirectories`. Relaunch the app and choose **Pi → Device** to filter the summaries, chart, and rankings. **All Macs** remains the default. Older sessions with copies under different Mac labels, or sessions without a known label, are shown under **Unattributed** and counted once in **All Macs**.
 
 Notes:
 

@@ -197,6 +197,7 @@ struct PiUsageRow: Sendable {
     /// The number of requests represented by this row. Main assistant messages contribute one;
     /// a completed subagent summary contributes its number of model turns.
     let requestCount: Int
+    var device: PiDevice = .unattributed
 
     init(
         timeCreated: Date,
@@ -286,7 +287,31 @@ struct PiGroupSummary: Sendable {
     }
 }
 
+enum PiDevice: Hashable, Sendable {
+    case named(String)
+    // Session origin is missing or multiple device archives contain a copy.
+    case unattributed
+
+    var title: String {
+        switch self {
+        case let .named(id): return id
+        case .unattributed: return "Unattributed"
+        }
+    }
+}
+
+struct PiUsageSelection: Sendable {
+    let rows: [PiUsageRow]
+    let sessionCount: Int
+    let forkedSessionCount: Int
+    let zeroCostRowCount: Int
+}
+
 struct PiSnapshot: Sendable {
+    struct SessionCounts: Sendable {
+        var total = 0
+        var forked = 0
+    }
     let sessionsDirectory: String
     let archiveDirectoryCount: Int
     let sourceWarnings: [String]
@@ -295,6 +320,21 @@ struct PiSnapshot: Sendable {
     let forkedSessionCount: Int
     let zeroCostRowCount: Int
     let updatedAt: Date
+    let deviceOptions: [PiDevice]
+    let sessionCountsByDevice: [PiDevice: SessionCounts]
+
+    func usage(for device: PiDevice?) -> PiUsageSelection {
+        guard let device else {
+            return PiUsageSelection(rows: self.rows, sessionCount: self.sessionCount,
+                forkedSessionCount: self.forkedSessionCount, zeroCostRowCount: self.zeroCostRowCount)
+        }
+
+        let rows = self.rows.filter { $0.device == device }
+        let counts = self.sessionCountsByDevice[device] ?? SessionCounts()
+        return PiUsageSelection(rows: rows, sessionCount: counts.total,
+            forkedSessionCount: counts.forked,
+            zeroCostRowCount: rows.count { $0.totalTokens > 0 && $0.costUSD == 0 })
+    }
 }
 
 struct AppSnapshot: Sendable {

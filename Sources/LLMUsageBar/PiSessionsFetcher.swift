@@ -72,20 +72,48 @@ struct PiSessionsFetcher: Sendable {
         .appendingPathComponent(".pi/agent/sessions", isDirectory: true)
 
     func fetch(
-        sessionsDirectory: String?, archiveDirectories: [String] = [], deduplicateForkHistory: Bool
+        sessionsDirectory: String?, archiveDirectories: [String] = [],
+        localDeviceID: String? = nil, archiveDeviceIDs: [String: String] = [:],
+        deduplicateForkHistory: Bool
     ) throws -> PiSnapshot {
         let local = self.resolveSessionsDirectory(sessionsDirectory)
         let archives = archiveDirectories
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .map { self.resolveSessionsDirectory($0) }
+        let archivePaths = Set(archives.map(\.path))
+        var sourceWarnings: [String] = []
+        var deviceIDsByRoot: [String: Set<String>] = [:]
+        if let id = Self.normalizedString(localDeviceID) {
+            deviceIDsByRoot[local.path, default: []].insert(id)
+        }
+        for (rawPath, rawID) in archiveDeviceIDs {
+            guard let path = Self.normalizedString(rawPath), let id = Self.normalizedString(rawID) else { continue }
+            let root = self.resolveSessionsDirectory(path).path
+            guard archivePaths.contains(root) else {
+                sourceWarnings.append("Pi device label has no matching archive directory: \(root)")
+                continue
+            }
+            deviceIDsByRoot[root, default: []].insert(id)
+        }
+        if !deviceIDsByRoot.isEmpty {
+            if Self.normalizedString(localDeviceID) == nil {
+                sourceWarnings.append("Local Pi sessions have no device label")
+            }
+            for path in archivePaths.sorted() where deviceIDsByRoot[path] == nil {
+                sourceWarnings.append("Pi archive has no device label: \(path)")
+            }
+        }
+
         var scannedRoots = Set<String>()
         var scannedPaths = Set<String>()
-        var sourceWarnings: [String] = []
+        var keyByPath: [String: SessionKey] = [:]
+        var deviceIDsBySession: [SessionKey: Set<String>] = [:]
         var selected: [SessionKey: CachedFile] = [:]
 
         for (index, directory) in ([local] + archives).enumerated() {
             guard scannedRoots.insert(directory.path).inserted else { continue }
+            let deviceIDs = deviceIDsByRoot[directory.path] ?? []
             // Pi may not have created its default directory yet. Archive roots, by contrast,
             // are explicitly configured and a missing one means the totals may be incomplete.
             if index == 0, sessionsDirectory == nil,
@@ -101,7 +129,13 @@ struct PiSessionsFetcher: Sendable {
             }
             var incomplete = listing.incomplete
             for fileURL in listing.files {
-                guard scannedPaths.insert(fileURL.path).inserted else { continue }
+                guard scannedPaths.insert(fileURL.path).inserted else {
+                    // Overlapping roots may report the same file under different labels.
+                    if !deviceIDs.isEmpty, let key = keyByPath[fileURL.path] {
+                        deviceIDsBySession[key, default: []].formUnion(deviceIDs)
+                    }
+                    continue
+                }
                 guard let identity = self.fileIdentity(
                     for: fileURL,
                     deduplicateForkHistory: deduplicateForkHistory)
@@ -128,6 +162,8 @@ struct PiSessionsFetcher: Sendable {
                 }
 
                 let key = parsed.sessionID.map(SessionKey.id) ?? .path(fileURL.path)
+                keyByPath[fileURL.path] = key
+                if !deviceIDs.isEmpty { deviceIDsBySession[key, default: []].formUnion(deviceIDs) }
                 // Prefer the copy with more readable usage, even if a truncated copy is newer
                 // or a malformed record makes it larger. Keep local first on an exact tie.
                 if let current = selected[key],
@@ -147,20 +183,41 @@ struct PiSessionsFetcher: Sendable {
         var rows: [PiUsageRow] = []
         var forkedSessionCount = 0
         var zeroCostRowCount = 0
-        var seenSubagentIdentities = Set<String>()
-        for file in selected.values.sorted(by: { $0.identity.path < $1.identity.path }) {
-            if file.parsed.isFork { forkedSessionCount += 1 }
+        var subagentRowIndices: [String: Int] = [:]
+        var sessionCountsByDevice: [PiDevice: PiSnapshot.SessionCounts] = [:]
+        for (key, file) in selected.sorted(by: { $0.value.identity.path < $1.value.identity.path }) {
+            let devices = deviceIDsBySession[key] ?? []
+            let device: PiDevice
+            if devices.count == 1, let id = devices.first { device = .named(id) }
+            else { device = .unattributed }
+
+            sessionCountsByDevice[device, default: .init()].total += 1
+            if file.parsed.isFork {
+                forkedSessionCount += 1
+                sessionCountsByDevice[device, default: .init()].forked += 1
+            }
             for parsedRow in file.parsed.rows {
                 // Copied fork history can contain the same completed subagent result.
-                if let identity = parsedRow.subagentIdentity,
-                   !seenSubagentIdentities.insert(identity).inserted { continue }
-                rows.append(parsedRow.row)
-                if parsedRow.row.totalTokens > 0 && parsedRow.row.costUSD == 0 {
+                if let identity = parsedRow.subagentIdentity {
+                    if let firstIndex = subagentRowIndices[identity] {
+                        if rows[firstIndex].device != device { rows[firstIndex].device = .unattributed }
+                        continue
+                    }
+                    subagentRowIndices[identity] = rows.count
+                }
+                var row = parsedRow.row
+                row.device = device
+                rows.append(row)
+                if row.totalTokens > 0 && row.costUSD == 0 {
                     zeroCostRowCount += 1
                 }
             }
         }
         rows.sort { $0.timeCreated > $1.timeCreated }
+        var deviceOptions = Set(deviceIDsByRoot.values.flatMap { $0 })
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            .map(PiDevice.named)
+        if !deviceOptions.isEmpty { deviceOptions.append(.unattributed) }
 
         return PiSnapshot(
             sessionsDirectory: local.path,
@@ -170,7 +227,9 @@ struct PiSessionsFetcher: Sendable {
             sessionCount: selected.count,
             forkedSessionCount: forkedSessionCount,
             zeroCostRowCount: zeroCostRowCount,
-            updatedAt: Date()
+            updatedAt: Date(),
+            deviceOptions: deviceOptions,
+            sessionCountsByDevice: sessionCountsByDevice
         )
     }
 

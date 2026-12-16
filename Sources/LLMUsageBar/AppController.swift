@@ -19,6 +19,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var managedLoginTask: Task<Void, Never>?
     private var claudeLoginTask: Task<Void, Never>?
     private var piHandoffTask: Task<Void, Never>?
+    private var piSelectedDevice: PiDevice?
     private var state: AppState!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -603,14 +604,53 @@ final class AppController: NSObject, NSApplicationDelegate {
             return
         }
 
+        if let selected = self.piSelectedDevice, !pi.deviceOptions.contains(selected) {
+            self.piSelectedDevice = nil
+        }
+        let hasNamedDevice = pi.deviceOptions.contains { device in
+            if case .named = device { return true }
+            return false
+        }
+        let localDeviceID = (self.state.currentConfig.piLocalDeviceID ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        func deviceTitle(_ device: PiDevice) -> String {
+            if case let .named(id) = device,
+               !localDeviceID.isEmpty,
+               id.trimmingCharacters(in: .whitespacesAndNewlines) == localDeviceID {
+                return "\(device.title) (This Mac)"
+            }
+            return device.title
+        }
+        if hasNamedDevice {
+            let selectedTitle = self.piSelectedDevice.map(deviceTitle) ?? "All Macs"
+            let deviceItem = NSMenuItem(title: "Device: \(selectedTitle)", action: nil, keyEquivalent: "")
+            let deviceMenu = NSMenu(title: "Pi device")
+            let allDevices = NSMenuItem(title: "All Macs", action: #selector(self.selectPiDevice(_:)), keyEquivalent: "")
+            allDevices.target = self
+            allDevices.representedObject = "all"
+            allDevices.state = self.piSelectedDevice == nil ? .on : .off
+            deviceMenu.addItem(allDevices)
+            for device in pi.deviceOptions {
+                let item = NSMenuItem(title: deviceTitle(device), action: #selector(self.selectPiDevice(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = device
+                item.state = self.piSelectedDevice == device ? .on : .off
+                deviceMenu.addItem(item)
+            }
+            deviceItem.submenu = deviceMenu
+            menu.addItem(deviceItem)
+        }
+
+        let usage = pi.usage(for: self.piSelectedDevice)
+        let rows = usage.rows
         let now = Date()
         let calendar = Calendar.current
-        let today = PiUsageAggregation.summary(rows: pi.rows, window: .today, now: now, calendar: calendar)
-        let lastSevenDays = PiUsageAggregation.summary(rows: pi.rows, window: .lastSevenDays, now: now, calendar: calendar)
-        let lastThirtyDays = PiUsageAggregation.summary(rows: pi.rows, window: .lastThirtyDays, now: now, calendar: calendar)
-        let lastNinetyDays = PiUsageAggregation.summary(rows: pi.rows, window: .lastNinetyDays, now: now, calendar: calendar)
+        let today = PiUsageAggregation.summary(rows: rows, window: .today, now: now, calendar: calendar)
+        let lastSevenDays = PiUsageAggregation.summary(rows: rows, window: .lastSevenDays, now: now, calendar: calendar)
+        let lastThirtyDays = PiUsageAggregation.summary(rows: rows, window: .lastThirtyDays, now: now, calendar: calendar)
+        let lastNinetyDays = PiUsageAggregation.summary(rows: rows, window: .lastNinetyDays, now: now, calendar: calendar)
 
-        menu.addItem(self.disabledItem("All-time: \(Formatting.compactNumber(pi.sessionCount)) files • \(Formatting.compactNumber(PiUsageAggregation.requestCount(rows: pi.rows))) requests"))
+        menu.addItem(self.disabledItem("All-time: \(Formatting.compactNumber(usage.sessionCount)) files • \(Formatting.compactNumber(PiUsageAggregation.requestCount(rows: rows))) requests"))
         menu.addItem(self.disabledItem("Local: \(Formatting.abbreviatedPath(pi.sessionsDirectory))"))
         if pi.archiveDirectoryCount > 0 {
             menu.addItem(self.disabledItem("Archive directories configured: \(pi.archiveDirectoryCount)"))
@@ -619,7 +659,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             menu.addItem(self.disabledItem("Pi totals may be incomplete (see Errors)"))
         }
         let chartDatasets = PiUsageAggregation.chartDatasets(
-            rows: pi.rows,
+            rows: rows,
             now: now,
             calendar: calendar)
         let summaryChartItem = NSMenuItem(title: "Pi usage summaries and token chart", action: nil, keyEquivalent: "")
@@ -648,7 +688,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
 
         let topModels = PiUsageAggregation.groupByModel(
-            rows: pi.rows,
+            rows: rows,
             window: .lastSevenDays,
             now: now,
             calendar: calendar)
@@ -659,7 +699,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         ))
 
         let topProviders = PiUsageAggregation.groupByProvider(
-            rows: pi.rows,
+            rows: rows,
             window: .lastThirtyDays,
             now: now,
             calendar: calendar)
@@ -670,7 +710,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         ))
 
         let topProjects = PiUsageAggregation.groupByProject(
-            rows: pi.rows,
+            rows: rows,
             window: .lastThirtyDays,
             now: now,
             calendar: calendar)
@@ -682,8 +722,8 @@ final class AppController: NSObject, NSApplicationDelegate {
 
         let dataQuality = NSMenuItem(title: "Data quality", action: nil, keyEquivalent: "")
         let dataQualityMenu = NSMenu(title: "Data quality")
-        dataQualityMenu.addItem(self.disabledItem("Zero-cost rows: \(Formatting.compactNumber(pi.zeroCostRowCount))"))
-        dataQualityMenu.addItem(self.disabledItem("Forked sessions: \(Formatting.compactNumber(pi.forkedSessionCount))"))
+        dataQualityMenu.addItem(self.disabledItem("Zero-cost rows: \(Formatting.compactNumber(usage.zeroCostRowCount))"))
+        dataQualityMenu.addItem(self.disabledItem("Forked sessions: \(Formatting.compactNumber(usage.forkedSessionCount))"))
         dataQualityMenu.addItem(self.disabledItem("Fork dedupe: \(self.state.currentConfig.piDeduplicateForkHistory ? "on" : "off")"))
         dataQuality.submenu = dataQualityMenu
         menu.addItem(dataQuality)
@@ -1289,6 +1329,15 @@ final class AppController: NSObject, NSApplicationDelegate {
             self.managedLoginTask = nil
             self.rebuildMenu()
         }
+    }
+
+    @objc private func selectPiDevice(_ sender: NSMenuItem) {
+        if let device = sender.representedObject as? PiDevice {
+            self.piSelectedDevice = device
+        } else {
+            self.piSelectedDevice = nil
+        }
+        self.rebuildMenu()
     }
 
     @objc private func toggleClaudeEnabled() {
