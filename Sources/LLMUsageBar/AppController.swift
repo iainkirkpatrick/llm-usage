@@ -224,11 +224,15 @@ final class AppController: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         self.addCodexSection(to: menu, snapshot: snapshot)
         if self.state.currentConfig.claudeEnabled {
-            menu.addItem(.separator())
-            self.addClaudeSection(to: menu, snapshot: snapshot)
-            if let accounts = ClaudeSwitcherUsageReader.read() {
+            let switcherAccounts = ClaudeSwitcherUsageReader.read()
+            // With claude-account in use, tracked profiles are optional.
+            if !snapshot.claudeAccounts.isEmpty || switcherAccounts == nil {
                 menu.addItem(.separator())
-                self.addClaudeSwitcherSection(to: menu, accounts: accounts)
+                self.addClaudeSection(to: menu, snapshot: snapshot)
+            }
+            if let switcherAccounts {
+                menu.addItem(.separator())
+                self.addClaudeSwitcherSection(to: menu, accounts: switcherAccounts)
             }
         }
 
