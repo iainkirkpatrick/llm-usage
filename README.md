@@ -182,6 +182,12 @@ Token totals are read locally from each profile's `projects/**/*.jsonl`, includi
 
 Removing a Claude account from tracking deletes only its tracking metadata, never its directory, sessions, or credentials. Claude account switching is not implemented by this feature.
 
+### Claude accounts in Pi
+
+If you switch Pi's Claude account with the dotfiles `claude-account` CLI and the Pi `claude-account` extension, the menu adds a **Claude accounts in Pi** section. It lists every stored account, marks the active one, and shows the five-hour and weekly allowance remaining as last seen in Pi. The extension records these in `~/.config/claude-account/usage/<email>.json` from claude-bridge responses (override the directory with `CLAUDE_ACCOUNT_HOME`). The app only reads those files: it makes no requests and never reads the stored tokens. Figures are as of the shown **Last seen in Pi** time; a window whose reset time has passed shows as reset. An account shows no usage until it has served a request in Pi.
+
+The menu-bar app ignores the Claude traffic restriction and the other variables a Pi session exports when it is started from inside Pi, for example by an agent running the installer. Otherwise every Claude Code usage check fails with a nonessential-traffic error. The `llm-usage claude` CLI helper still honours an inherited restriction.
+
 Node must be discoverable from common paths, your login shell, or `LLM_BAR_NODE_PATH`.
 
 Runtime refresh logs are written to `~/.llm-usage-bar/app.log`.

@@ -50,6 +50,11 @@ if let mode = helperMode,
     withExtendedLifetime(signals) { dispatchMain() }
 }
 
+// When started from a Pi session (e.g. by an agent running the installer), the
+// menu-bar app would otherwise keep that session's traffic restriction and
+// refuse every Claude Code usage check. The CLI helpers above keep it.
+AppLaunchEnvironment.dropInheritedPiSession()
+
 let app = NSApplication.shared
 let delegate = AppController()
 app.delegate = delegate

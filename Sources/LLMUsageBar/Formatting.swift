@@ -37,6 +37,13 @@ enum Formatting {
         return date.formatted(date: .omitted, time: .shortened)
     }
 
+    static func lastSeen(_ date: Date, now: Date = Date()) -> String {
+        if Calendar.current.isDate(date, inSameDayAs: now) {
+            return "today \(date.formatted(date: .omitted, time: .shortened))"
+        }
+        return date.formatted(date: .abbreviated, time: .shortened)
+    }
+
     static func dateTime(_ date: Date?) -> String {
         guard let date else { return "no expiry" }
         return date.formatted(date: .abbreviated, time: .shortened)

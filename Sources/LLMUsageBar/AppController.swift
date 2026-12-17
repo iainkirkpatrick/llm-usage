@@ -226,6 +226,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         if self.state.currentConfig.claudeEnabled {
             menu.addItem(.separator())
             self.addClaudeSection(to: menu, snapshot: snapshot)
+            if let accounts = ClaudeSwitcherUsageReader.read() {
+                menu.addItem(.separator())
+                self.addClaudeSwitcherSection(to: menu, accounts: accounts)
+            }
         }
 
         // OpenCode Go collection and settings remain available, but its menu section is hidden until it is needed again.
@@ -1011,6 +1015,32 @@ final class AppController: NSObject, NSApplicationDelegate {
         guard text.count > limit else { return text }
         let prefix = text.prefix(max(0, limit - 1))
         return "\(prefix)…"
+    }
+
+    private func addClaudeSwitcherSection(to menu: NSMenu, accounts: [ClaudeSwitcherAccount]) {
+        menu.addItem(self.disabledItem("Claude accounts in Pi"))
+        guard !accounts.isEmpty else {
+            menu.addItem(self.disabledItem("No accounts. Add one with: claude-account add <email>"))
+            return
+        }
+        let now = Date()
+        for account in accounts {
+            menu.addItem(.separator())
+            menu.addItem(self.disabledItem(account.isActive ? "\(account.email) — active" : account.email))
+            guard let usage = account.usage else {
+                menu.addItem(self.disabledItem("No usage seen yet. Use this account in Pi to record it."))
+                continue
+            }
+            for (title, window) in [("5h", usage.fiveHour), ("Weekly", usage.weekly)] {
+                guard let window else { continue }
+                if let resetAt = window.resetAt, resetAt <= now {
+                    menu.addItem(self.disabledItem("\(title): reset since last seen"))
+                } else {
+                    menu.addItem(self.disabledItem("\(title) remaining: \(Formatting.percent(window.remainingPercent)) (resets in \(Formatting.relativeReset(window.resetAt)))"))
+                }
+            }
+            menu.addItem(self.disabledItem("Last seen in Pi: \(Formatting.lastSeen(usage.capturedAt, now: now))"))
+        }
     }
 
     private func disabledItem(_ title: String) -> NSMenuItem {
