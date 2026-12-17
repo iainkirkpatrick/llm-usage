@@ -20,6 +20,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var claudeLoginTask: Task<Void, Never>?
     private var piHandoffTask: Task<Void, Never>?
     private var piSelectedDevice: PiDevice?
+    private var claudeCentral = ClaudeCentralUsage()
     private var state: AppState!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -88,8 +89,19 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func refreshAndUpdateMenu(forceClaude: Bool = false) async {
+        async let central = self.state.currentConfig.claudeEnabled ? ClaudeSwitcherUsageReader.fetchCentral() : nil
         await self.state.refresh(forceClaude: forceClaude) {
             self.rebuildMenu()
+        }
+        switch await central {
+        case .success(let usage)?:
+            self.claudeCentral = ClaudeCentralUsage(usage: usage)
+        case .failure(let error)?:
+            // Keep the last central readings; they are still the newest known.
+            self.claudeCentral.error = error.localizedDescription
+            AppLog.error("Central Claude usage unavailable: \(error.localizedDescription)")
+        case nil:
+            self.claudeCentral = ClaudeCentralUsage()
         }
         await self.handleExpiringCodexResets()
         self.rebuildMenu()
@@ -224,7 +236,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         self.addCodexSection(to: menu, snapshot: snapshot)
         if self.state.currentConfig.claudeEnabled {
-            let switcherAccounts = ClaudeSwitcherUsageReader.read()
+            let switcherAccounts = ClaudeSwitcherUsageReader.read(central: self.claudeCentral.usage)
             // With claude-account in use, tracked profiles are optional.
             if !snapshot.claudeAccounts.isEmpty || switcherAccounts == nil {
                 menu.addItem(.separator())
@@ -1044,6 +1056,10 @@ final class AppController: NSObject, NSApplicationDelegate {
                 }
             }
             menu.addItem(self.disabledItem("Last seen in Pi: \(Formatting.lastSeen(usage.capturedAt, now: now))"))
+        }
+        if let error = self.claudeCentral.error {
+            menu.addItem(.separator())
+            menu.addItem(self.disabledItem("Other Macs' readings unavailable: \(self.truncated(error, limit: 80))"))
         }
     }
 

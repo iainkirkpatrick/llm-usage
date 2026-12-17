@@ -61,4 +61,61 @@ final class ClaudeSwitcherUsageTests: XCTestCase {
         XCTAssertEqual(AppLaunchEnvironment.inheritedPiSessionNames(pi),
                        ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_OAUTH_TOKEN", "PI_CODING_AGENT", "PI_SESSION_ID"])
     }
+
+    func testCentralReadingsMergeWithLocalNewestFirst() throws {
+        let directory = try self.temporaryDirectory()
+        try "a@x.com\t1\nb@x.com\t1\n".write(to: directory.appendingPathComponent("accounts"), atomically: true, encoding: .utf8)
+        try #"{"version":1,"email":"a@x.com","capturedAt":"2026-12-17T02:00:00Z","fiveHour":{"utilization":0.5}}"#
+            .write(to: directory.appendingPathComponent("usage/a@x.com.json"), atomically: true, encoding: .utf8)
+        try #"{"version":1,"email":"b@x.com","capturedAt":"2026-12-17T02:00:00Z","fiveHour":{"utilization":0.5}}"#
+            .write(to: directory.appendingPathComponent("usage/b@x.com.json"), atomically: true, encoding: .utf8)
+        let older = ClaudeSwitcherUsage(capturedAt: Date(timeIntervalSince1970: 1_797_400_000),
+                                        fiveHour: RateWindow(usedPercent: 90, resetAt: nil), weekly: nil)
+        let newer = ClaudeSwitcherUsage(capturedAt: Date(timeIntervalSince1970: 1_797_480_000),
+                                        fiveHour: RateWindow(usedPercent: 10, resetAt: nil), weekly: nil)
+        let accounts = try XCTUnwrap(ClaudeSwitcherUsageReader.read(
+            directory: directory, central: ["a@x.com": older, "b@x.com": newer, "c@x.com": newer]))
+        XCTAssertEqual(accounts.map(\.email), ["a@x.com", "b@x.com", "c@x.com"])
+        XCTAssertEqual(accounts.map { $0.usage?.fiveHour?.usedPercent }, [50, 10, 10])
+
+        // Central readings alone are enough to show the section.
+        let empty = try self.temporaryDirectory()
+        XCTAssertEqual(ClaudeSwitcherUsageReader.read(directory: empty, central: ["c@x.com": newer])?.map(\.email), ["c@x.com"])
+    }
+
+    func testCentralTargetComesFromPiEnvironmentFile() {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var requestedTokenFile: String?
+        let file = """
+        EXA_API_KEY=ignored
+        # export PI_SESSION_SEARCH_API_URL="http://commented"
+        export PI_SESSION_SEARCH_API_URL="http://smart-tv-pi:47383/"
+        export PI_SESSION_SEARCH_API_TOKEN_FILE="$HOME/.pi/agent/session-search-api.token"
+        """
+        let target = ClaudeSwitcherUsageReader.centralTarget(piEnvironmentFile: file) { path in
+            requestedTokenFile = path
+            return "secret"
+        }
+        XCTAssertEqual(target, .init(url: URL(string: "http://smart-tv-pi:47383/v1/claude-usage")!, token: "secret"))
+        XCTAssertEqual(requestedTokenFile, home + "/.pi/agent/session-search-api.token")
+        XCTAssertNil(ClaudeSwitcherUsageReader.centralTarget(piEnvironmentFile: "EXA_API_KEY=x"))
+        XCTAssertNil(ClaudeSwitcherUsageReader.centralTarget(piEnvironmentFile: nil))
+        XCTAssertEqual(ClaudeSwitcherUsageReader.centralTarget(
+            piEnvironmentFile: "PI_SESSION_SEARCH_API_URL=https://h\nPI_SESSION_SEARCH_API_TOKEN=t") { _ in nil }?.token, "t")
+    }
+
+    func testParsesCentralResponseSkippingInvalidSnapshots() throws {
+        let data = Data(#"""
+        {"snapshots":[
+          {"version":1,"email":"a@x.com","capturedAt":"2026-12-17T02:00:00.000Z","sevenDay":{"utilization":0.25,"resetsAt":1797883200}},
+          {"version":1,"email":"../b@x.com","capturedAt":"2026-12-17T02:00:00Z","fiveHour":{"utilization":0.1}},
+          {"version":1,"email":"c@x.com","capturedAt":"2026-12-17T02:00:00Z"}
+        ]}
+        """#.utf8)
+        let usage = try XCTUnwrap(ClaudeSwitcherUsageReader.parseCentralResponse(data))
+        XCTAssertEqual(Array(usage.keys), ["a@x.com"])
+        XCTAssertEqual(usage["a@x.com"]?.weekly?.remainingPercent, 75)
+        XCTAssertNil(ClaudeSwitcherUsageReader.parseCentralResponse(Data("[]".utf8)))
+    }
 }
+
