@@ -181,9 +181,8 @@ struct AntigravityUsageFetcher {
             throw AntigravityUsageError.launchFailed
         }
 
-        var argv: [UnsafeMutablePointer<CChar>?] = [executable.path, "usage", "--json"].map { value -> UnsafeMutablePointer<CChar>? in
-            strdup(value)
-        }
+        let arguments: [String] = [executable.path, "usage", "--json"]
+        var argv: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) }
         var envp: [UnsafeMutablePointer<CChar>?] = environment.map { entry -> UnsafeMutablePointer<CChar>? in
             strdup("\(entry.key)=\(entry.value)")
         }
