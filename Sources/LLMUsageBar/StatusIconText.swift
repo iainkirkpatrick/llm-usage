@@ -3,67 +3,39 @@ import Foundation
 
 @MainActor
 enum StatusIconText {
-    private static let codexImage = Self.loadTemplateImage(named: "ProviderIcon-codex")
-    private static let openCodeImage = Self.loadTemplateImage(named: "ProviderIcon-opencode")
+    private static let logos = Dictionary(uniqueKeysWithValues: ["codex", "claude", "gemini", "opencode"].compactMap { name in
+        Self.loadTemplateImage(named: "ProviderIcon-\(name)").map { (name, $0) }
+    })
 
     private static let logoSize = NSSize(width: 16, height: 16)
     private static let rowFont = NSFont.monospacedDigitSystemFont(ofSize: 8, weight: .semibold)
 
-    static func makeStackedImage(
-        codexSession: Int?,
-        codexSessionResetAt: Date?,
-        codexWeekly: Int?,
-        codexWeeklyResetAt: Date?,
-        openCodeSession: Int?,
-        openCodeSessionResetAt: Date?,
-        openCodeWeekly: Int?,
-        openCodeWeeklyResetAt: Date?
-    ) -> NSImage?
-    {
-        var segments: [NSImage] = []
-
-        if codexSession != nil || codexWeekly != nil {
-            if let segment = self.makeSegment(
-                logo: self.codexImage,
-                top: self.labeledPercent(prefix: "S", value: codexSession, resetAt: codexSessionResetAt),
-                bottom: self.labeledPercent(prefix: "W", value: codexWeekly, resetAt: codexWeeklyResetAt)
-            ) {
-                segments.append(segment)
-            }
+    /// Section IDs name the reading's source; several can share one provider logo.
+    static func makeImage(sectionID: String, lines: (top: String, bottom: String)) -> NSImage? {
+        let provider = switch sectionID {
+        case "claude-pi": "claude"
+        case "antigravity": "gemini"
+        default: sectionID
         }
+        let image = self.makeSegment(logo: self.logos[provider], top: lines.top, bottom: lines.bottom)
+        image?.isTemplate = true
+        return image
+    }
 
-        if openCodeSession != nil || openCodeWeekly != nil {
-            if let segment = self.makeSegment(
-                logo: self.openCodeImage,
-                top: self.labeledPercent(prefix: "S", value: openCodeSession, resetAt: openCodeSessionResetAt),
-                bottom: self.labeledPercent(prefix: "W", value: openCodeWeekly, resetAt: openCodeWeeklyResetAt)
-            ) {
-                segments.append(segment)
-            }
+    static func lines(for cells: [UsageOverviewCell], now: Date) -> (top: String, bottom: String) {
+        func value(_ cell: UsageOverviewCell?) -> String {
+            // An elapsed or missing reading has no current percentage.
+            guard let cell, cell.value.hasSuffix("%") else { return "—" }
+            return cell.value
         }
-
-        guard !segments.isEmpty else { return nil }
-
-        let spacing: CGFloat = 4
-        let totalWidth = segments.reduce(0) { $0 + $1.size.width } + spacing * CGFloat(max(0, segments.count - 1))
-        let totalHeight = segments.map(\.size.height).max() ?? 16
-
-        let canvas = NSImage(size: NSSize(width: totalWidth, height: totalHeight))
-        canvas.lockFocus()
-
-        var x: CGFloat = 0
-        for (index, segment) in segments.enumerated() {
-            let y = (totalHeight - segment.size.height) / 2
-            segment.draw(in: NSRect(x: x, y: y, width: segment.size.width, height: segment.size.height))
-            x += segment.size.width
-            if index < segments.count - 1 {
-                x += spacing
-            }
+        func reset(_ cell: UsageOverviewCell?) -> String? { cell?.resetAt.map { self.shortReset($0, now: now) } }
+        if let cell = cells.first, cells.count == 1 {
+            return ([cell.menuBarPrefix, value(cell)].compactMap { $0 }.joined(separator: " "), reset(cell) ?? "")
         }
-
-        canvas.unlockFocus()
-        canvas.isTemplate = true
-        return canvas
+        func line(_ prefix: String, _ cell: UsageOverviewCell?) -> String {
+            [prefix, value(cell), reset(cell)].compactMap { $0 }.joined(separator: " ")
+        }
+        return (line("S", cells.first), line("W", cells.dropFirst().first))
     }
 
     private static func makeSegment(logo: NSImage?, top: String, bottom: String) -> NSImage? {
@@ -111,15 +83,8 @@ enum StatusIconText {
         return image
     }
 
-    private static func labeledPercent(prefix: String, value: Int?, resetAt: Date?) -> String {
-        let amount = value.map { "\($0)%" } ?? "—"
-        let reset = self.shortReset(resetAt)
-        return "\(prefix) \(amount) \(reset)"
-    }
-
-    private static func shortReset(_ date: Date?) -> String {
-        guard let date else { return "?" }
-        let interval = Int(date.timeIntervalSinceNow)
+    private static func shortReset(_ date: Date, now: Date) -> String {
+        let interval = Int(date.timeIntervalSince(now))
         if interval <= 0 { return "now" }
 
         let days = interval / 86_400

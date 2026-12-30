@@ -24,8 +24,7 @@ cp -R "$built_app_bundle" "$DIST_DIR/$APP_NAME/Contents/Resources/LLMUsageBar_LL
 # Keep provider icons directly in the app resource directory as well. SwiftPM resource bundle
 # layouts differ across Xcode/Swift versions (flat vs Contents/Resources); direct copies make the
 # packaged app independent of that implementation detail.
-cp "$ROOT_DIR/Sources/LLMUsageBar/Resources/ProviderIcon-codex.svg" "$DIST_DIR/$APP_NAME/Contents/Resources/ProviderIcon-codex.svg"
-cp "$ROOT_DIR/Sources/LLMUsageBar/Resources/ProviderIcon-opencode.svg" "$DIST_DIR/$APP_NAME/Contents/Resources/ProviderIcon-opencode.svg"
+cp "$ROOT_DIR"/Sources/LLMUsageBar/Resources/ProviderIcon-*.svg "$DIST_DIR/$APP_NAME/Contents/Resources/"
 cp "$ROOT_DIR/dist-node/llm-usage.mjs" "$DIST_DIR/$APP_NAME/Contents/Resources/llm-usage.mjs"
 cp "$ROOT_DIR/node/runtime-package.json" "$DIST_DIR/$APP_NAME/Contents/Resources/package.json"
 cp "$ROOT_DIR/Assets/AppIcon.icns" "$DIST_DIR/$APP_NAME/Contents/Resources/AppIcon.icns"

@@ -1,11 +1,16 @@
-# LLM Usage Bar (Codex + Claude + OpenCode Go + Pi)
+# LLM Usage Bar (Codex + Claude + Gemini + OpenCode Go + Pi)
 
 Small macOS menu bar app to track:
 
 - **Codex** usage (session + weekly + credits + saved rate-limit resets)
 - **Claude** multi-subscription usage (five-hour/weekly/model-specific allowances, reset times, and local Claude Code token totals)
-- **OpenCode Go** usage (5h/weekly/monthly + model usage history for GLM-5, Kimi K2.5, MiniMax M2.5)
+- **Gemini via Antigravity** (the tightest reported Gemini quota, with model groups and reset times in account details)
+- **OpenCode Go** usage (5h/weekly/monthly)
 - **Pi** local session usage (today / last 7d / last 30d / last 90d, a selectable 90d/6m/1y/All token chart, and model/provider/project summaries)
+
+The menu shows one compact row per account. Percentages are **remaining**, and adjacent times are countdowns. **Reset passed** means the previous reset time elapsed but no new quota has been observed. Click an account for its identity, sources, errors, and actions; click **Pi activity** for device selection and charts. Accounts are ordered by soonest weekly reset; click a **5h** or **Week** heading to sort by that reset instead. Accounts without a known upcoming reset come last.
+
+The menu bar shows one account. To choose it, click any account and select **Show in menu bar**. A dash means there is no current reading. If the chosen account is unavailable because it was removed or its provider was turned off, the primary Codex account is shown instead.
 
 ## Build & Run
 
@@ -102,9 +107,7 @@ Example:
   "codexManagedAccounts" : [],
   "codexPrimaryAccountID" : null,
   "codexPiHandoffAccountID" : null,
-  "openCodeCookieHeader" : null,
   "openCodeEnabled" : true,
-  "openCodeWorkspaceID" : null,
   "piArchiveDirectories" : [],
   "piArchiveDeviceIDs" : {},
   "piDeduplicateForkHistory" : true,
@@ -150,7 +153,7 @@ If the menu reports a stale handoff:
 1. Choose **Clear stale Pi handoff…** in the Codex section. This clears only the stale association; it does not copy, replace, or delete credentials.
 2. The displaced account may need **Settings → Managed Codex accounts → Sign in again…**, because its only live credential had been in Pi before the external login replaced it.
 3. To resume managed switching, choose **Manage this active Pi account…** for the account Pi actually uses. Exit Pi sessions before a credential handoff, as above.
-4. Select **Use for menu-bar glyph** if you want a different account displayed in the menu bar.
+4. Select **Make primary Codex account** to choose which account automatic saved resets apply to. It is also shown in the menu bar until you choose another account there.
 
 Saved-reset spending is disabled while handoff ownership is inconsistent, and an observed-but-not-managed Pi account cannot spend resets through a stale native home. Disabled reset menus explain the actual condition: manage the active Pi account, clear a stale handoff, wait for an operation, resolve a pending request, or refresh unavailable usage. Refresh advice is not shown in place of missing credential ownership. Inactive accounts with independent working credentials remain readable.
 
@@ -272,21 +275,15 @@ Notes:
 - Fork dedupe avoids double-counting copied history in forked session files by ignoring entries older than the fork session header timestamp.
 - Top models, providers, and projects are ranked by tokens. The displayed cost is the amount recorded in the logs; some providers record zero even when they report usage.
 
+### Gemini via Antigravity setup
+
+Install a recent [Antigravity CLI](https://antigravity.google/docs/cli/commands/usage/) (`agy`, v1.5.22 or later) and sign in there with your Google account. Open the **Gemini · Antigravity** account row and choose **Enable Gemini quota checks**. You can also enable or disable checks from **Settings**.
+
+The app runs `agy usage --json` with the active CLI login at startup and no more often than every five minutes on automatic refresh. Use **Check Gemini now** or the overview refresh button to check on demand. The app does not read Google credentials or request sign-in itself; sign in to `agy` before enabling checks, as its behaviour when signed out has not been verified. API-key and enterprise logins may not return percentage quotas for this view; no quota is displayed when the CLI does not supply one. The app tracks quota inside Antigravity, not separate Gemini API limits. Use `LLM_BAR_AGY_PATH` if the executable is not in a standard installation directory or on the app's `PATH`.
+
 ### OpenCode Go setup
 
-You can provide auth in three ways:
-
-1. **Menu → Settings → Import OpenCode cookie from Chromium** (recommended)
-2. **Menu → Settings → Set OpenCode cookie…**
-3. Set `openCodeCookieHeader` in `~/.llm-usage-bar/config.json`
-
-Optional:
-
-- `openCodeWorkspaceID`: force a specific `wrk_...` workspace id.
-
-If `openCodeWorkspaceID` is not set, the app auto-detects the first workspace.
-
-If no manual cookie is configured, the fetcher also attempts a Chromium/Chrome cookie auto-import at runtime.
+Turn on checks from the **OpenCode Go** row or with **Settings → Enable OpenCode Go**. The app calls OpenCode's [documented usage endpoint](https://opencode.ai/docs/go/#usage) with the Go API key already saved by Pi (`~/.pi/agent/auth.json`) or, if Pi has none or its key is rejected, by OpenCode (`~/.local/share/opencode/auth.json`). Keys are read on each refresh and never copied. To add one, use `/login` in Pi or `/connect` in OpenCode. Pi keys defined as shell commands or environment references are not supported.
 
 ## Environment overrides
 
@@ -295,8 +292,7 @@ You can also run with env vars. These values affect the current process only: un
 - `LLM_BAR_CODEX_PATH`
 - `LLM_BAR_CLAUDE_PATH` (Claude Code executable for explicit sign-in)
 - `LLM_BAR_NODE_PATH`
-- `LLM_BAR_OPENCODE_COOKIE`
-- `LLM_BAR_OPENCODE_WORKSPACE_ID`
+- `LLM_BAR_AGY_PATH` (absolute path to the Antigravity CLI)
 - `LLM_BAR_PI_SESSIONS_DIR`
 - `LLM_BAR_PI_DEDUPE_FORKS`
 - `LLM_BAR_REFRESH_SECONDS`
@@ -305,7 +301,6 @@ Example:
 
 ```bash
 LLM_BAR_CODEX_PATH="$HOME/Applications/Assistants/codex/codex" \
-LLM_BAR_OPENCODE_COOKIE='auth=...' \
 LLM_BAR_PI_SESSIONS_DIR="$HOME/.pi/agent/sessions" \
 swift run LLMUsageBar
 ```
@@ -317,7 +312,6 @@ swift run LLMUsageBar
 
 ## Notes
 
-- OpenCode usage-history access currently relies on internal web server-function endpoints used by the OpenCode web UI.
 - Managed Codex accounts use the installed Codex CLI and app-server; LLM Usage Bar does not shell out to CodexBar.
 
 ## Validation

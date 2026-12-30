@@ -67,9 +67,8 @@ struct AppConfig: Codable, Equatable, Sendable {
     var claudeUsageSource: ClaudeUsageSource
     var claudeAutoRefreshEnabled: Bool
     var claudeAccounts: [ClaudeAccountProfile]
+    var antigravityEnabled: Bool
     var openCodeEnabled: Bool
-    var openCodeWorkspaceID: String?
-    var openCodeCookieHeader: String?
     var piEnabled: Bool
     var piSessionsDirectory: String?
     var piArchiveDirectories: [String]
@@ -91,8 +90,6 @@ struct AppConfig: Codable, Equatable, Sendable {
         claudeUsageSource: .claudeCode,
         claudeAccounts: [],
         openCodeEnabled: true,
-        openCodeWorkspaceID: nil,
-        openCodeCookieHeader: nil,
         piEnabled: true,
         piSessionsDirectory: nil,
         piDeduplicateForkHistory: true,
@@ -109,9 +106,8 @@ struct AppConfig: Codable, Equatable, Sendable {
         claudeUsageSource: ClaudeUsageSource = .claudeCode,
         claudeAutoRefreshEnabled: Bool = true,
         claudeAccounts: [ClaudeAccountProfile] = [],
+        antigravityEnabled: Bool = false,
         openCodeEnabled: Bool,
-        openCodeWorkspaceID: String?,
-        openCodeCookieHeader: String?,
         piEnabled: Bool,
         piSessionsDirectory: String?,
         piArchiveDirectories: [String] = [],
@@ -129,14 +125,13 @@ struct AppConfig: Codable, Equatable, Sendable {
         self.claudeUsageSource = claudeUsageSource
         self.claudeAutoRefreshEnabled = claudeAutoRefreshEnabled
         self.claudeAccounts = claudeAccounts
+        self.antigravityEnabled = antigravityEnabled
         self.openCodeEnabled = openCodeEnabled
-        self.openCodeWorkspaceID = openCodeWorkspaceID
         self.piEnabled = piEnabled
         self.piSessionsDirectory = piSessionsDirectory
         self.piArchiveDirectories = piArchiveDirectories
         self.piLocalDeviceID = piLocalDeviceID
         self.piArchiveDeviceIDs = piArchiveDeviceIDs
-        self.openCodeCookieHeader = openCodeCookieHeader
         self.piDeduplicateForkHistory = piDeduplicateForkHistory
         self.autoRedeemExpiringCodexResets = autoRedeemExpiringCodexResets
         self.codexManagedAccounts = codexManagedAccounts
@@ -159,9 +154,8 @@ struct AppConfig: Codable, Equatable, Sendable {
         case claudeUsageSource
         case claudeAutoRefreshEnabled
         case claudeAccounts
+        case antigravityEnabled
         case openCodeEnabled
-        case openCodeWorkspaceID
-        case openCodeCookieHeader
         case piEnabled
         case piSessionsDirectory
         case piArchiveDirectories
@@ -184,9 +178,8 @@ struct AppConfig: Codable, Equatable, Sendable {
         self.claudeUsageSource = try container.decodeIfPresent(ClaudeUsageSource.self, forKey: .claudeUsageSource) ?? .oauth
         self.claudeAutoRefreshEnabled = try container.decodeIfPresent(Bool.self, forKey: .claudeAutoRefreshEnabled) ?? defaults.claudeAutoRefreshEnabled
         self.claudeAccounts = try container.decodeIfPresent([ClaudeAccountProfile].self, forKey: .claudeAccounts) ?? defaults.claudeAccounts
+        self.antigravityEnabled = try container.decodeIfPresent(Bool.self, forKey: .antigravityEnabled) ?? defaults.antigravityEnabled
         self.openCodeEnabled = try container.decodeIfPresent(Bool.self, forKey: .openCodeEnabled) ?? defaults.openCodeEnabled
-        self.openCodeWorkspaceID = try container.decodeIfPresent(String.self, forKey: .openCodeWorkspaceID)
-        self.openCodeCookieHeader = try container.decodeIfPresent(String.self, forKey: .openCodeCookieHeader)
         self.piEnabled = try container.decodeIfPresent(Bool.self, forKey: .piEnabled) ?? defaults.piEnabled
         self.piSessionsDirectory = try container.decodeIfPresent(String.self, forKey: .piSessionsDirectory)
         // This is an optional input; a malformed archive setting must not erase
@@ -444,8 +437,6 @@ enum ConfigStore {
     private static var environmentOverrides: [String: String] {
         let env = ProcessInfo.processInfo.environment
         let keys = [
-            "LLM_BAR_OPENCODE_COOKIE",
-            "LLM_BAR_OPENCODE_WORKSPACE_ID",
             "LLM_BAR_REFRESH_SECONDS",
             "LLM_BAR_PI_SESSIONS_DIR",
             "LLM_BAR_PI_DEDUPE_FORKS",
@@ -565,12 +556,6 @@ enum ConfigStore {
             // The in-memory AppConfig is the effective configuration and therefore contains env
             // values. Preserve the disk value for overridden fields so an unrelated account/UI save
             // cannot turn a process-local override into a permanent setting.
-            if self.hasEnvironmentOverride("LLM_BAR_OPENCODE_COOKIE") {
-                valueToWrite.openCodeCookieHeader = persisted.openCodeCookieHeader
-            }
-            if self.hasEnvironmentOverride("LLM_BAR_OPENCODE_WORKSPACE_ID") {
-                valueToWrite.openCodeWorkspaceID = persisted.openCodeWorkspaceID
-            }
             if self.hasEnvironmentOverride("LLM_BAR_PI_SESSIONS_DIR") {
                 valueToWrite.piSessionsDirectory = persisted.piSessionsDirectory
             }
@@ -711,8 +696,6 @@ enum ConfigStore {
     private static func applyEnvironmentOverrides(to base: AppConfig) -> AppConfig {
         let env = ProcessInfo.processInfo.environment
         var config = base
-        config.openCodeCookieHeader = self.normalizedString(env["LLM_BAR_OPENCODE_COOKIE"]) ?? config.openCodeCookieHeader
-        config.openCodeWorkspaceID = self.normalizedString(env["LLM_BAR_OPENCODE_WORKSPACE_ID"]) ?? config.openCodeWorkspaceID
         config.piSessionsDirectory = self.normalizedString(env["LLM_BAR_PI_SESSIONS_DIR"]) ?? config.piSessionsDirectory
 
         if let refresh = env["LLM_BAR_REFRESH_SECONDS"], let value = Int(refresh), value >= 30 {

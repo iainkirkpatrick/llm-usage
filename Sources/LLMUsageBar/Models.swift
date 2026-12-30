@@ -77,71 +77,12 @@ struct OpenCodeGoLimits: Sendable {
     let fiveHour: RateWindow?
     let weekly: RateWindow?
     let monthly: RateWindow?
-    let updatedAt: Date
-}
-
-struct OpenCodeUsageRow: Sendable {
-    let timeCreated: Date
-    let model: String
-    let inputTokens: Int
-    let outputTokens: Int
-    let reasoningTokens: Int
-    let cacheReadTokens: Int
-    let cacheWrite5mTokens: Int
-    let cacheWrite1hTokens: Int
-    let costUSD: Double
-    let plan: String?
-}
-
-struct OpenCodeModelSummary: Sendable {
-    let model: String
-    let requestCount: Int
-    let totalCostUSD: Double
-    let totalInputTokens: Int
-    let totalOutputTokens: Int
-
-    static func aggregate(
-        rows: [OpenCodeUsageRow],
-        window: TimeInterval,
-        now: Date = Date()) -> [OpenCodeModelSummary]
-    {
-        let models = ["glm-5", "kimi-k2.5", "minimax-m2.5"]
-        let cutoff = now.addingTimeInterval(-window)
-
-        var buckets: [String: (count: Int, cost: Double, input: Int, output: Int)] = [:]
-        for model in models {
-            buckets[model] = (0, 0, 0, 0)
-        }
-
-        for row in rows where row.timeCreated >= cutoff {
-            let key = models.first(where: { row.model.lowercased().contains($0) })
-            guard let key else { continue }
-
-            var value = buckets[key] ?? (0, 0, 0, 0)
-            value.count += 1
-            value.cost += row.costUSD
-            value.input += row.inputTokens + row.cacheReadTokens + row.cacheWrite5mTokens + row.cacheWrite1hTokens
-            value.output += row.outputTokens + row.reasoningTokens
-            buckets[key] = value
-        }
-
-        return models.map { model in
-            let value = buckets[model] ?? (0, 0, 0, 0)
-            return OpenCodeModelSummary(
-                model: model,
-                requestCount: value.count,
-                totalCostUSD: value.cost,
-                totalInputTokens: value.input,
-                totalOutputTokens: value.output
-            )
-        }
-    }
 }
 
 struct OpenCodeSnapshot: Sendable {
-    let workspaceID: String
-    let limits: OpenCodeGoLimits?
-    let rows: [OpenCodeUsageRow]
+    /// The app whose saved API key was used.
+    let source: String
+    let limits: OpenCodeGoLimits
     let updatedAt: Date
 }
 

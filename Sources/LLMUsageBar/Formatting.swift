@@ -11,9 +11,9 @@ enum Formatting {
         return String(format: "$%.2f", value)
     }
 
-    static func relativeReset(_ date: Date?) -> String {
+    static func relativeReset(_ date: Date?, now: Date = Date()) -> String {
         guard let date else { return "unknown" }
-        let interval = Int(date.timeIntervalSinceNow)
+        let interval = Int(date.timeIntervalSince(now))
         if interval <= 0 { return "now" }
 
         let days = interval / 86_400

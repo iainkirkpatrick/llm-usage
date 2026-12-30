@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import UserNotifications
 
 private final class CodexResetSelection: NSObject {
@@ -13,7 +14,7 @@ private final class CodexResetSelection: NSObject {
 }
 
 @MainActor
-final class AppController: NSObject, NSApplicationDelegate {
+final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var refreshTask: Task<Void, Never>?
     private var managedLoginTask: Task<Void, Never>?
@@ -21,6 +22,13 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var piHandoffTask: Task<Void, Never>?
     private var piSelectedDevice: PiDevice?
     private var claudeCentral = ClaudeCentralUsage()
+    private let overview = NSPopover()
+    private var overviewHost: NSHostingController<UsageOverviewView>?
+    private var overviewClock: Task<Void, Never>?
+    private var antigravityRefreshTask: Task<Void, Never>?
+    private var antigravityLastAttempt: Date?
+    private var antigravitySnapshot: AntigravitySnapshot?
+    private var antigravityError: String?
     private var state: AppState!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -38,8 +46,13 @@ final class AppController: NSObject, NSApplicationDelegate {
             button.title = "LLM"
             button.image = nil
             button.imagePosition = .imageLeading
+            button.target = self
+            button.action = #selector(self.toggleOverview(_:))
+            button.setAccessibilityLabel("LLM Usage Bar")
         }
-
+        self.overview.behavior = .transient
+        self.overview.animates = false
+        self.overview.delegate = self
         self.rebuildMenu()
 
         Task { [weak self] in
@@ -51,6 +64,9 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         self.refreshTask?.cancel()
+        self.overviewClock?.cancel()
+        self.antigravityRefreshTask?.cancel()
+        AntigravityUsageFetcher.stopAll()
         ClaudeAuthRefreshCLI.stopAll()
         ClaudeOwnerUsageProbe.stopAll()
         self.managedLoginTask?.cancel()
@@ -83,12 +99,14 @@ final class AppController: NSObject, NSApplicationDelegate {
             guard let self else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(self.state.refreshInterval * 1_000_000_000))
+                guard !Task.isCancelled else { return }
                 await self.refreshAndUpdateMenu()
             }
         }
     }
 
     private func refreshAndUpdateMenu(forceClaude: Bool = false) async {
+        self.startAntigravityRefresh(force: forceClaude)
         async let central = self.state.currentConfig.claudeEnabled ? ClaudeSwitcherUsageReader.fetchCentral() : nil
         await self.state.refresh(forceClaude: forceClaude) {
             self.rebuildMenu()
@@ -214,117 +232,194 @@ final class AppController: NSObject, NSApplicationDelegate {
         return true
     }
 
-    private func rebuildMenu() {
-        let menu = NSMenu()
-        let snapshot = self.state.snapshot
-
-        let titleItem = NSMenuItem(title: "LLM Usage Bar", action: nil, keyEquivalent: "")
-        titleItem.isEnabled = false
-        menu.addItem(titleItem)
-
-        let updateStatus = self.state.isRefreshing
-            ? "Updating…"
-            : "Last updated: \(Formatting.lastUpdated(snapshot.updatedAt))"
-        let updatedItem = NSMenuItem(
-            title: updateStatus,
-            action: nil,
-            keyEquivalent: ""
-        )
-        updatedItem.isEnabled = false
-        menu.addItem(updatedItem)
-
-        menu.addItem(.separator())
-        self.addCodexSection(to: menu, snapshot: snapshot)
-        if self.state.currentConfig.claudeEnabled {
-            let switcherAccounts = ClaudeSwitcherUsageReader.read(central: self.claudeCentral.usage)
-            // With claude-account in use, tracked profiles are optional.
-            if !snapshot.claudeAccounts.isEmpty || switcherAccounts == nil {
-                menu.addItem(.separator())
-                self.addClaudeSection(to: menu, snapshot: snapshot)
-            }
-            if let switcherAccounts {
-                menu.addItem(.separator())
-                self.addClaudeSwitcherSection(to: menu, accounts: switcherAccounts)
-            }
+    @objc private func toggleOverview(_ sender: NSStatusBarButton) {
+        if self.overview.isShown {
+            self.overview.performClose(sender)
+        } else {
+            self.updateOverview()
+            self.overview.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+            self.overviewHost?.view.window?.makeKey()
         }
-
-        // OpenCode Go collection and settings remain available, but its menu section is hidden until it is needed again.
-        menu.addItem(.separator())
-        self.addPiSection(to: menu, snapshot: snapshot)
-
-        if !snapshot.errors.isEmpty {
-            menu.addItem(.separator())
-            let errorItem = NSMenuItem(title: "⚠︎ Errors (\(snapshot.errors.count))", action: nil, keyEquivalent: "")
-            let errorMenu = NSMenu(title: "Errors")
-            for error in snapshot.errors {
-                let item = NSMenuItem(title: self.truncated(error, limit: 90), action: nil, keyEquivalent: "")
-                item.isEnabled = false
-                errorMenu.addItem(item)
-            }
-            errorItem.submenu = errorMenu
-            menu.addItem(errorItem)
-        }
-
-        menu.addItem(.separator())
-
-        let refreshItem = NSMenuItem(title: "Refresh now", action: #selector(self.refreshNow), keyEquivalent: "r")
-        refreshItem.target = self
-        menu.addItem(refreshItem)
-
-        self.addSettingsSection(to: menu)
-
-        menu.addItem(.separator())
-        let quit = NSMenuItem(title: "Quit", action: #selector(self.quit), keyEquivalent: "q")
-        quit.target = self
-        menu.addItem(quit)
-
-        self.statusItem.menu = menu
-        self.updateStatusTitle(snapshot: snapshot)
     }
 
-    private func addCodexSection(to menu: NSMenu, snapshot: AppSnapshot) {
-        let header = NSMenuItem(title: "Codex accounts", action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        menu.addItem(header)
-        let recordedHandoffLabel = self.state.piHandoffAccountID.flatMap { id in
-            self.state.managedCodexAccounts.first(where: { $0.id == id })?.label
-        }
-        menu.addItem(self.disabledItem(self.state.isPiHandoffOutOfSync
-            ? "Pi handoff out of sync — recorded \(recordedHandoffLabel ?? "unknown") is not confirmed active."
-            : "Pi handoff: \(self.state.piHandoffStatus)"))
-        if self.state.isPiHandoffOutOfSync {
-            let recover = NSMenuItem(title: "Clear stale Pi handoff…", action: #selector(self.forgetStalePiHandoff), keyEquivalent: "")
-            recover.target = self
-            recover.isEnabled = self.piHandoffTask == nil
-            menu.addItem(recover)
-        }
-
-        var accounts = snapshot.codexAccounts
-        if accounts.isEmpty {
-            // Show configured managed profiles immediately while the first refresh or login is in flight.
-            accounts = self.state.managedCodexAccounts.map {
-                CodexAccountSnapshot(
-                    id: $0.id.uuidString,
-                    label: $0.label,
-                    email: $0.email,
-                    usage: nil,
-                    error: nil)
+    func popoverDidShow(_ notification: Notification) {
+        self.overviewClock?.cancel()
+        self.overviewClock = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                guard !Task.isCancelled, let self, self.overview.isShown else { return }
+                self.rebuildMenu()
             }
         }
+    }
 
-        guard !accounts.isEmpty else {
-            menu.addItem(self.disabledItem("No managed Codex accounts configured."))
+    func popoverDidClose(_ notification: Notification) {
+        self.overviewClock?.cancel()
+        self.overviewClock = nil
+    }
+
+    private func rebuildMenu() {
+        self.updateStatusTitle()
+        if self.overview.isShown { self.updateOverview() }
+    }
+
+    private static let menuBarAccountKey = "menu-bar-account"
+
+    private func overviewSections(now: Date) -> [UsageOverviewSection] {
+        let snapshot = self.state.snapshot
+        let config = self.state.currentConfig
+        var sections: [UsageOverviewSection] = []
+        if config.codexEnabled { sections.append(self.codexOverview(snapshot: snapshot, now: now)) }
+        if config.claudeEnabled { sections.append(contentsOf: self.claudeOverview(snapshot: snapshot, now: now)) }
+        sections.append(self.antigravityOverview(now: now))
+        sections.append(self.openCodeOverview(snapshot: snapshot, now: now))
+
+        func key(_ section: UsageOverviewSection, _ row: UsageOverviewRow) -> String { "\(section.id)/\(row.id)" }
+        func canShow(_ section: UsageOverviewSection, _ row: UsageOverviewRow) -> Bool {
+            switch section.id {
+            case "antigravity": config.antigravityEnabled
+            case "opencode": config.openCodeEnabled
+            default: row.id != "setup"
+            }
+        }
+        let available = Set(sections.flatMap { section in section.rows.filter { canShow(section, $0) }.map { key(section, $0) } })
+        // Keep an unavailable choice saved, but show the primary Codex account meanwhile.
+        let chosen = UserDefaults.standard.string(forKey: Self.menuBarAccountKey)
+        let shown = chosen.flatMap { available.contains($0) ? $0 : nil } ?? "codex/\(self.state.primaryCodexAccountKey)"
+
+        return sections.map { section in
+            var section = section
+            section.rows = section.rows.map { row in
+                guard canShow(section, row) else { return row }
+                let rowKey = key(section, row)
+                var updated = row
+                updated.inMenuBar = rowKey == shown
+                updated.detail = { [weak self] in
+                    let menu = row.detail()
+                    let item = NSMenuItem(title: "Show in menu bar", action: #selector(AppController.showInMenuBar(_:)), keyEquivalent: "")
+                    item.target = self
+                    item.representedObject = rowKey
+                    item.state = rowKey == shown ? .on : .off
+                    menu.addItem(.separator())
+                    menu.addItem(item)
+                    return menu
+                }
+                return updated
+            }
+            return section
+        }
+    }
+
+    @objc private func showInMenuBar(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        UserDefaults.standard.set(key, forKey: Self.menuBarAccountKey)
+        self.rebuildMenu()
+    }
+
+    private func updateOverview() {
+        let snapshot = self.state.snapshot
+        let config = self.state.currentConfig
+        let now = Date()
+        let isRefreshing = self.state.isRefreshing || self.antigravityRefreshTask != nil
+        var sections = self.overviewSections(now: now)
+        let sortKey = "overview-sort-column"
+        let sortColumn = UserDefaults.standard.string(forKey: sortKey) ?? "Week"
+        sections = sections.map { $0.sorted(byResetIn: sortColumn) }
+
+        var issues = snapshot.errors
+        if config.claudeEnabled, let error = self.claudeCentral.error { issues.append("Claude on other Macs: \(error)") }
+        if config.antigravityEnabled, let error = self.antigravityError { issues.append("Gemini: \(error)") }
+        if let error = self.state.handoffRecoveryError { issues.append("Codex Pi handoff: \(error)") }
+        let hasStaleHandoff = self.state.isPiHandoffOutOfSync
+        if hasStaleHandoff { issues.append(self.state.piHandoffStatus) }
+
+        let updateStatus = isRefreshing ? "Updating…" : snapshot.updatedAt == .distantPast
+            ? "Not yet updated" : "Updated \(Formatting.lastUpdated(snapshot.updatedAt))"
+        let screen = self.statusItem.button?.window?.screen ?? NSScreen.main
+        let bodyHeightLimit = max(75, min(460, (screen?.visibleFrame.height ?? 700) - 145))
+        let view = UsageOverviewView(sections: sections, updateStatus: updateStatus, isRefreshing: isRefreshing,
+            bodyHeightLimit: bodyHeightLimit, sortColumn: sortColumn, sort: { [weak self] column in
+                UserDefaults.standard.set(column, forKey: sortKey)
+                self?.updateOverview()
+            }, refresh: { [weak self] in self?.refreshNow() },
+            piMenu: config.piEnabled ? { [weak self] in
+                let menu = NSMenu(title: "Pi activity")
+                self?.addPiSection(to: menu, snapshot: snapshot)
+                return menu
+            } : nil,
+            issuesMenu: issues.isEmpty ? nil : { [weak self] in
+                let menu = NSMenu(title: "Issues")
+                for issue in issues {
+                    guard let self else { break }
+                    let item = self.disabledItem(self.truncated(issue, limit: 120))
+                    item.toolTip = issue
+                    menu.addItem(item)
+                }
+                if hasStaleHandoff, let self { menu.addItem(self.handoffRecoveryItem()) }
+                return menu
+            },
+            settingsMenu: { [weak self] in self?.makeSettingsMenu() ?? NSMenu() })
+        if let host = self.overviewHost {
+            host.rootView = view
+        } else {
+            let host = NSHostingController(rootView: view)
+            self.overviewHost = host
+            self.overview.contentViewController = host
+        }
+        self.overview.contentSize = NSSize(width: UsageOverviewView.width,
+            height: UsageOverviewView.height(sections: sections, bodyHeightLimit: bodyHeightLimit))
+    }
+
+    private func codexOverview(snapshot: AppSnapshot, now: Date) -> UsageOverviewSection {
+        let fetched = Dictionary(snapshot.codexAccounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let profilesByID = Dictionary(grouping: self.state.managedCodexAccounts, by: \.id)
+        var seen = Set<UUID>()
+        // Use configured identities so removed accounts cannot linger until the next poll.
+        let rows = self.state.managedCodexAccounts.filter { seen.insert($0.id).inserted }.map { profile in
+            let key = profile.id.uuidString
+            if (profilesByID[profile.id]?.count ?? 0) > 1 {
+                return UsageOverviewRow(id: key, title: profile.label, status: "Duplicate account ID") { [weak self] in
+                    let menu = NSMenu(title: "Codex account")
+                    if let self { menu.addItem(self.disabledItem("Fix the duplicate account ID in Settings before using this account.")) }
+                    return menu
+                }
+            }
+            let account = fetched[key] ?? CodexAccountSnapshot(id: key, label: profile.label,
+                email: profile.email, usage: nil, error: nil)
+            let id = profile.id
+            let active = id == self.state.activePiCodexAccountID
+            let status: String? = if id == self.state.authenticatingCodexAccountID { "Signing in…" }
+                else if account.error != nil { "Unavailable" }
+                else if account.usage?.session == nil && account.usage?.weekly == nil { "No quota yet" }
+                else { nil }
+            let cells = status == nil ? [UsageOverviewQuota.cell(account.usage?.session, now: now),
+                                          UsageOverviewQuota.cell(account.usage?.weekly, now: now)] : []
+            return UsageOverviewRow(id: account.id, title: account.label, active: active, cells: cells, status: status) { [weak self] in
+                let menu = NSMenu(title: account.label)
+                self?.addCodexAccountSection(to: menu, account: account)
+                if let self, self.state.isPiHandoffOutOfSync && id == self.state.piHandoffAccountID {
+                    menu.addItem(self.handoffRecoveryItem())
+                }
+                return menu
+            }
+        }
+        let empty = UsageOverviewRow(id: "setup", title: "Managed accounts", status: "Setup needed") { [weak self] in
+            let menu = NSMenu(title: "Codex setup")
+            guard let self else { return menu }
             let add = NSMenuItem(title: "Add a managed Codex account…", action: #selector(self.addManagedCodexAccount), keyEquivalent: "")
             add.target = self
             add.isEnabled = !self.state.isCodexAccountOperationInProgress
             menu.addItem(add)
-            return
+            return menu
         }
+        return UsageOverviewSection(id: "codex", title: "Codex", columns: ["5h", "Week"], rows: rows.isEmpty ? [empty] : rows)
+    }
 
-        for (index, account) in accounts.enumerated() {
-            if index > 0 { menu.addItem(.separator()) }
-            self.addCodexAccountSection(to: menu, account: account)
-        }
+    private func handoffRecoveryItem() -> NSMenuItem {
+        let recover = NSMenuItem(title: "Clear stale Pi handoff…", action: #selector(self.forgetStalePiHandoff), keyEquivalent: "")
+        recover.target = self
+        recover.isEnabled = self.piHandoffTask == nil
+        return recover
     }
 
     private func addCodexAccountSection(to menu: NSMenu, account: CodexAccountSnapshot) {
@@ -346,19 +441,9 @@ final class AppController: NSObject, NSApplicationDelegate {
             return
         }
 
-        let session = NSMenuItem(
-            title: "Session left: \(Formatting.percent(codex.session?.remainingPercent)) (resets in \(Formatting.relativeReset(codex.session?.resetAt)))",
-            action: nil,
-            keyEquivalent: "")
-        session.isEnabled = false
-        menu.addItem(session)
-
-        let weekly = NSMenuItem(
-            title: "Weekly left: \(Formatting.percent(codex.weekly?.remainingPercent)) (resets in \(Formatting.relativeReset(codex.weekly?.resetAt)))",
-            action: nil,
-            keyEquivalent: "")
-        weekly.isEnabled = false
-        menu.addItem(weekly)
+        self.addQuotaDetail("Session", window: codex.session, to: menu)
+        self.addQuotaDetail("Weekly", window: codex.weekly, to: menu)
+        menu.addItem(self.disabledItem("Last checked: \(Formatting.lastSeen(codex.updatedAt))"))
 
         let pendingCreditID = self.state.pendingCodexResetCreditID(for: account.id)
         if let pendingCreditID {
@@ -446,172 +531,113 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func addClaudeSection(to menu: NSMenu, snapshot: AppSnapshot) {
-        menu.addItem(self.disabledItem("Claude accounts"))
-        let accounts = snapshot.claudeAccounts
-        guard !accounts.isEmpty else {
-            menu.addItem(self.disabledItem("No Claude accounts tracked. Add one in Settings."))
-            return
+    private func addClaudeAccountDetails(to menu: NSMenu, account: ClaudeAccountSnapshot) {
+        let profile = self.state.claudeAccounts.first(where: { $0.id == account.id })
+        let email = account.codeUsage?.identity.email ?? account.quota?.email ?? profile?.codeEmail ?? profile?.email
+        menu.addItem(self.disabledItem(email.map { "\(account.label) — \($0)" } ?? account.label))
+        if account.codeUsage == nil, self.state.currentConfig.claudeUsageSource == .claudeCode {
+            let source = account.quotaSource == .defaultClaudeCode ? "default login" : "configured profile"
+            menu.addItem(self.disabledItem("Source: Claude Code — \(source)"))
         }
-        for account in accounts {
-            menu.addItem(.separator())
-            let profile = self.state.claudeAccounts.first(where: { $0.id == account.id })
-            let email = account.codeUsage?.identity.email ?? account.quota?.email ?? profile?.codeEmail ?? profile?.email
-            menu.addItem(self.disabledItem(email.map { "\(account.label) — \($0)" } ?? account.label))
-            if account.codeUsage == nil, self.state.currentConfig.claudeUsageSource == .claudeCode {
-                let source = account.quotaSource == .defaultClaudeCode ? "default login" : "configured profile"
-                menu.addItem(self.disabledItem("Source: Claude Code — \(source)"))
+        if let codeUsage = account.codeUsage {
+            let source = account.quotaSource == .defaultClaudeCode ? "default login" : "configured profile"
+            menu.addItem(self.disabledItem("Source: Claude Code — \(source)"))
+            func usageLine(_ title: String, _ window: ClaudeCLIUsageWindow?) -> NSMenuItem? {
+                guard let window else { return nil }
+                let remaining = Formatting.percent(100 - window.usedPercent)
+                let reset = window.resetDescription.map { " (\($0))" } ?? ""
+                return self.disabledItem("\(title) remaining: \(remaining)\(reset)")
             }
-            if let codeUsage = account.codeUsage {
-                let source = account.quotaSource == .defaultClaudeCode ? "default login" : "configured profile"
-                menu.addItem(self.disabledItem("Source: Claude Code — \(source)"))
-                func usageLine(_ title: String, _ window: ClaudeCLIUsageWindow?) -> NSMenuItem? {
-                    guard let window else { return nil }
-                    let remaining = Formatting.percent(100 - window.usedPercent)
-                    let reset = window.resetDescription.map { " (\($0))" } ?? ""
-                    return self.disabledItem("\(title) remaining: \(remaining)\(reset)")
-                }
-                if let item = usageLine("5h", codeUsage.usage.fiveHour) { menu.addItem(item) }
-                if let item = usageLine("Weekly", codeUsage.usage.weekly) { menu.addItem(item) }
-                for model in codeUsage.usage.modelWindows {
-                    if let item = usageLine("\(model.title) weekly", model.window) { menu.addItem(item) }
-                }
-                if let error = account.quotaError {
-                    menu.addItem(self.disabledItem("Last known reading — not refreshed"))
-                    menu.addItem(self.disabledItem("Refresh error: \(self.truncated(error, limit: 100))"))
-                }
-                menu.addItem(self.disabledItem("Last checked: \(Formatting.lastUpdated(codeUsage.capturedAt))"))
-                menu.addItem(self.disabledItem("Claude Code may return cached readings."))
-            } else if let quota = account.quota {
-                menu.addItem(self.disabledItem("Source: OAuth API — \(account.quotaSource.title)"))
-                if let fiveHour = quota.fiveHour {
-                    menu.addItem(self.disabledItem("5h remaining: \(Formatting.percent(fiveHour.remainingPercent)) (resets in \(Formatting.relativeReset(fiveHour.resetAt)))"))
-                }
-                if let weekly = quota.weekly {
-                    menu.addItem(self.disabledItem("Weekly remaining: \(Formatting.percent(weekly.remainingPercent)) (resets in \(Formatting.relativeReset(weekly.resetAt)))"))
-                }
-                for model in quota.modelWindows {
-                    menu.addItem(self.disabledItem("\(model.title) weekly: \(Formatting.percent(model.window.remainingPercent)) remaining (resets in \(Formatting.relativeReset(model.window.resetAt)))"))
-                }
-                if let extra = quota.extraUsage, let spend = extra.usedUSD {
-                    let cap = extra.limitUSD.map(Formatting.currency) ?? "limit unavailable"
-                    menu.addItem(self.disabledItem("Extra usage: \(Formatting.currency(spend)) / \(cap)"))
-                }
-            } else if let error = account.quotaError {
-                menu.addItem(self.disabledItem("Quota unavailable: \(self.truncated(error, limit: 100))"))
-            } else {
-                menu.addItem(self.disabledItem("Quota unavailable"))
+            if let item = usageLine("5h", codeUsage.usage.fiveHour) { menu.addItem(item) }
+            if let item = usageLine("Weekly", codeUsage.usage.weekly) { menu.addItem(item) }
+            for model in codeUsage.usage.modelWindows {
+                if let item = usageLine("\(model.title) weekly", model.window) { menu.addItem(item) }
             }
-            if let error = account.quotaError, account.quota != nil {
-                menu.addItem(self.disabledItem("Quota unavailable: \(self.truncated(error, limit: 100))"))
+            if let error = account.quotaError {
+                menu.addItem(self.disabledItem("Last known reading — not refreshed"))
+                menu.addItem(self.disabledItem("Refresh error: \(self.truncated(error, limit: 100))"))
             }
-            if let localError = account.localError {
-                menu.addItem(self.disabledItem("Local usage unavailable: \(self.truncated(localError, limit: 100))"))
+            menu.addItem(self.disabledItem("Last checked: \(Formatting.lastUpdated(codeUsage.capturedAt))"))
+            menu.addItem(self.disabledItem("Claude Code may return cached readings."))
+        } else if let quota = account.quota {
+            menu.addItem(self.disabledItem("Source: OAuth API — \(account.quotaSource.title)"))
+            self.addQuotaDetail("5h", window: quota.fiveHour, to: menu)
+            self.addQuotaDetail("Weekly", window: quota.weekly, to: menu)
+            for model in quota.modelWindows {
+                self.addQuotaDetail("\(model.title) weekly", window: model.window, to: menu)
             }
-            if let local = account.localUsage, local.fileCount == 0 {
-                menu.addItem(self.disabledItem("No local sessions yet."))
-            } else if let local = account.localUsage {
-                let now = Date()
-                for (title, interval) in [("Today", Calendar.current.startOfDay(for: now)), ("7d", now.addingTimeInterval(-7 * 24 * 60 * 60)), ("30d", now.addingTimeInterval(-30 * 24 * 60 * 60))] {
-                    let summary = ClaudeTokenSummary.aggregate(rows: local.rows, since: interval, now: now)
-                    let item = NSMenuItem(title: "Local tokens — \(title): \(Formatting.compactNumber(summary.totalTokens))", action: nil, keyEquivalent: "")
-                    let details = NSMenu(title: title)
-                    details.addItem(self.disabledItem("Input: \(Formatting.compactNumber(summary.inputTokens))"))
-                    details.addItem(self.disabledItem("Output: \(Formatting.compactNumber(summary.outputTokens))"))
-                    details.addItem(self.disabledItem("Cache read: \(Formatting.compactNumber(summary.cacheReadTokens))"))
-                    details.addItem(self.disabledItem("Cache write: \(Formatting.compactNumber(summary.cacheWriteTokens))"))
-                    item.submenu = details
-                    menu.addItem(item)
-                }
-                if local.unreadableFileCount > 0 {
-                    menu.addItem(self.disabledItem("Partial logs: \(local.unreadableFileCount) unreadable file(s)."))
-                }
-                menu.addItem(self.disabledItem("Profile history only; may include prior logins."))
+            if let extra = quota.extraUsage, let spend = extra.usedUSD {
+                let cap = extra.limitUSD.map(Formatting.currency) ?? "limit unavailable"
+                menu.addItem(self.disabledItem("Extra usage: \(Formatting.currency(spend)) / \(cap)"))
             }
+        } else if let error = account.quotaError {
+            menu.addItem(self.disabledItem("Quota unavailable: \(self.truncated(error, limit: 100))"))
+        } else {
+            menu.addItem(self.disabledItem("Quota unavailable"))
+        }
+        if let error = account.quotaError, account.quota != nil {
+            menu.addItem(self.disabledItem("Quota unavailable: \(self.truncated(error, limit: 100))"))
+        }
+        if let localError = account.localError {
+            menu.addItem(self.disabledItem("Local usage unavailable: \(self.truncated(localError, limit: 100))"))
+        }
+        if let local = account.localUsage, local.fileCount == 0 {
+            menu.addItem(self.disabledItem("No local sessions yet."))
+        } else if let local = account.localUsage {
+            let now = Date()
+            for (title, interval) in [("Today", Calendar.current.startOfDay(for: now)), ("7d", now.addingTimeInterval(-7 * 24 * 60 * 60)), ("30d", now.addingTimeInterval(-30 * 24 * 60 * 60))] {
+                let summary = ClaudeTokenSummary.aggregate(rows: local.rows, since: interval, now: now)
+                let item = NSMenuItem(title: "Local tokens — \(title): \(Formatting.compactNumber(summary.totalTokens))", action: nil, keyEquivalent: "")
+                let details = NSMenu(title: title)
+                details.addItem(self.disabledItem("Input: \(Formatting.compactNumber(summary.inputTokens))"))
+                details.addItem(self.disabledItem("Output: \(Formatting.compactNumber(summary.outputTokens))"))
+                details.addItem(self.disabledItem("Cache read: \(Formatting.compactNumber(summary.cacheReadTokens))"))
+                details.addItem(self.disabledItem("Cache write: \(Formatting.compactNumber(summary.cacheWriteTokens))"))
+                item.submenu = details
+                menu.addItem(item)
+            }
+            if local.unreadableFileCount > 0 {
+                menu.addItem(self.disabledItem("Partial logs: \(local.unreadableFileCount) unreadable file(s)."))
+            }
+            menu.addItem(self.disabledItem("Profile history only; may include prior logins."))
         }
     }
 
-    private func addOpenCodeSection(to menu: NSMenu, snapshot: AppSnapshot) {
-        let header = NSMenuItem(title: "OpenCode Go", action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        menu.addItem(header)
-
-        guard let openCode = snapshot.openCode else {
-            menu.addItem(self.disabledItem("No data"))
-            return
+    private func openCodeOverview(snapshot: AppSnapshot, now: Date) -> UsageOverviewSection {
+        let enabled = self.state.currentConfig.openCodeEnabled
+        let error = snapshot.errors.first { $0.hasPrefix("OpenCode Go: ") }
+        let cells = snapshot.openCode.map { [$0.limits.fiveHour, $0.limits.weekly, $0.limits.monthly]
+            .map { UsageOverviewQuota.cell($0, now: now) } } ?? []
+        let status: String? = if !enabled { "Not connected" }
+            else if !cells.isEmpty { nil }
+            else if error?.hasSuffix(OpenCodeGoError.missingKey.localizedDescription) == true { "Setup needed" }
+            else if error != nil { "Unavailable" }
+            else if self.state.isRefreshing { "Checking…" }
+            else { "No data yet" }
+        let row = UsageOverviewRow(id: "subscription", title: "Subscription", cells: status == nil ? cells : [], status: status) { [weak self] in
+            let menu = NSMenu(title: "OpenCode Go")
+            guard let self else { return menu }
+            if let openCode = snapshot.openCode {
+                menu.addItem(self.disabledItem("Source: API key saved in \(openCode.source)"))
+                self.addQuotaDetail("5h", window: openCode.limits.fiveHour, to: menu)
+                self.addQuotaDetail("Weekly", window: openCode.limits.weekly, to: menu)
+                self.addQuotaDetail("Monthly", window: openCode.limits.monthly, to: menu)
+                menu.addItem(self.disabledItem("Last checked: \(Formatting.lastSeen(openCode.updatedAt))"))
+            } else if let error {
+                menu.addItem(self.disabledItem(self.truncated(error, limit: 120)))
+                menu.addItem(self.disabledItem("Run /login in Pi or /connect in OpenCode to save a Go API key."))
+            } else {
+                menu.addItem(self.disabledItem("Uses the OpenCode Go API key saved in Pi or OpenCode."))
+            }
+            if !enabled {
+                menu.addItem(.separator())
+                let enable = NSMenuItem(title: "Enable OpenCode Go", action: #selector(self.toggleOpenCodeEnabled), keyEquivalent: "")
+                enable.target = self
+                menu.addItem(enable)
+            }
+            return menu
         }
-
-        let workspace = NSMenuItem(title: "Workspace: \(openCode.workspaceID)", action: nil, keyEquivalent: "")
-        workspace.isEnabled = false
-        menu.addItem(workspace)
-
-        if let limits = openCode.limits {
-            let fiveHour = NSMenuItem(
-                title: "5h left: \(Formatting.percent(limits.fiveHour?.remainingPercent)) (resets in \(Formatting.relativeReset(limits.fiveHour?.resetAt)))",
-                action: nil,
-                keyEquivalent: ""
-            )
-            fiveHour.isEnabled = false
-            menu.addItem(fiveHour)
-
-            let weekly = NSMenuItem(
-                title: "Weekly left: \(Formatting.percent(limits.weekly?.remainingPercent)) (resets in \(Formatting.relativeReset(limits.weekly?.resetAt)))",
-                action: nil,
-                keyEquivalent: ""
-            )
-            weekly.isEnabled = false
-            menu.addItem(weekly)
-
-            let monthly = NSMenuItem(
-                title: "Monthly left: \(Formatting.percent(limits.monthly?.remainingPercent)) (resets in \(Formatting.relativeReset(limits.monthly?.resetAt)))",
-                action: nil,
-                keyEquivalent: ""
-            )
-            monthly.isEnabled = false
-            menu.addItem(monthly)
-        } else {
-            menu.addItem(self.disabledItem("Billing summary unavailable from current OpenCode API"))
-        }
-
-        menu.addItem(self.disabledItem("Usage rows fetched: \(Formatting.compactNumber(openCode.rows.count))"))
-
-        let latestUsage = openCode.rows.first?.timeCreated
-        if let latestUsage {
-            menu.addItem(self.disabledItem("Latest usage: \(Formatting.lastUpdated(latestUsage))"))
-        }
-
-        let lastFiveHours = OpenCodeModelSummary.aggregate(rows: openCode.rows, window: 5 * 60 * 60)
-        let lastSevenDays = OpenCodeModelSummary.aggregate(rows: openCode.rows, window: 7 * 24 * 60 * 60)
-
-        menu.addItem(.separator())
-        let fiveHeader = NSMenuItem(title: "Usage history (last 5h)", action: nil, keyEquivalent: "")
-        fiveHeader.isEnabled = false
-        menu.addItem(fiveHeader)
-
-        for item in lastFiveHours {
-            let row = NSMenuItem(
-                title: "• \(item.model): \(item.requestCount) req • \(Formatting.currency(item.totalCostUSD))",
-                action: nil,
-                keyEquivalent: ""
-            )
-            row.isEnabled = false
-            menu.addItem(row)
-        }
-
-        menu.addItem(.separator())
-        let weekHeader = NSMenuItem(title: "Usage history (last 7d)", action: nil, keyEquivalent: "")
-        weekHeader.isEnabled = false
-        menu.addItem(weekHeader)
-
-        for item in lastSevenDays {
-            let row = NSMenuItem(
-                title: "• \(item.model): \(item.requestCount) req • \(Formatting.currency(item.totalCostUSD))",
-                action: nil,
-                keyEquivalent: ""
-            )
-            row.isEnabled = false
-            menu.addItem(row)
-        }
+        return .init(id: "opencode", title: "OpenCode Go", columns: ["5h", "Week", "Month"], rows: [row])
     }
 
     private func addPiSection(to menu: NSMenu, snapshot: AppSnapshot) {
@@ -676,7 +702,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             menu.addItem(self.disabledItem("Archive directories configured: \(pi.archiveDirectoryCount)"))
         }
         if !pi.sourceWarnings.isEmpty {
-            menu.addItem(self.disabledItem("Pi totals may be incomplete (see Errors)"))
+            menu.addItem(self.disabledItem("Pi totals may be incomplete (see Issues)"))
         }
         let chartDatasets = PiUsageAggregation.chartDatasets(
             rows: rows,
@@ -749,10 +775,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         menu.addItem(dataQuality)
     }
 
-    private func addSettingsSection(to menu: NSMenu) {
+    private func makeSettingsMenu() -> NSMenu {
         let config = self.state.currentConfig
-
-        let settingsItem = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
         let settingsMenu = NSMenu(title: "Settings")
 
         let codexToggle = NSMenuItem(title: "Enable Codex", action: #selector(self.toggleCodexEnabled), keyEquivalent: "")
@@ -784,7 +808,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             let accountItem = NSMenuItem(title: profile.email.map { "\(profile.label) — \($0)" } ?? profile.label, action: nil, keyEquivalent: "")
             let accountMenu = NSMenu(title: profile.label)
 
-            let select = NSMenuItem(title: "Use for menu-bar glyph", action: #selector(self.selectCodexPrimaryAccount(_:)), keyEquivalent: "")
+            let select = NSMenuItem(title: "Make primary Codex account", action: #selector(self.selectCodexPrimaryAccount(_:)), keyEquivalent: "")
             select.target = self
             select.representedObject = profile.id
             select.state = self.state.primaryCodexAccountKey == profile.id.uuidString ? .on : .off
@@ -824,9 +848,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         managedAccountsItem.submenu = managedAccountsMenu
         settingsMenu.addItem(managedAccountsItem)
 
-        // OpenCode Go settings remain implemented but are intentionally hidden until needed again.
         let claudeToggle = NSMenuItem(title: "Enable Claude", action: #selector(self.toggleClaudeEnabled), keyEquivalent: "")
         claudeToggle.target = self
+        claudeToggle.isEnabled = self.claudeLoginTask == nil
         claudeToggle.state = config.claudeEnabled ? .on : .off
         settingsMenu.addItem(claudeToggle)
 
@@ -904,6 +928,16 @@ final class AppController: NSObject, NSApplicationDelegate {
         claudeAccountsItem.isEnabled = config.claudeEnabled
         settingsMenu.addItem(claudeAccountsItem)
 
+        let antigravityToggle = NSMenuItem(title: "Enable Gemini via Antigravity", action: #selector(self.toggleAntigravityEnabled), keyEquivalent: "")
+        antigravityToggle.target = self
+        antigravityToggle.state = config.antigravityEnabled ? .on : .off
+        settingsMenu.addItem(antigravityToggle)
+
+        let openCodeToggle = NSMenuItem(title: "Enable OpenCode Go", action: #selector(self.toggleOpenCodeEnabled), keyEquivalent: "")
+        openCodeToggle.target = self
+        openCodeToggle.state = config.openCodeEnabled ? .on : .off
+        settingsMenu.addItem(openCodeToggle)
+
         let piToggle = NSMenuItem(title: "Enable Pi", action: #selector(self.togglePiEnabled), keyEquivalent: "")
         piToggle.target = self
         piToggle.state = config.piEnabled ? .on : .off
@@ -955,8 +989,11 @@ final class AppController: NSObject, NSApplicationDelegate {
             settingsMenu.addItem(notice)
         }
 
-        settingsItem.submenu = settingsMenu
-        menu.addItem(settingsItem)
+        settingsMenu.addItem(.separator())
+        let quit = NSMenuItem(title: "Quit LLM Usage Bar", action: #selector(self.quit), keyEquivalent: "q")
+        quit.target = self
+        settingsMenu.addItem(quit)
+        return settingsMenu
     }
 
     private func refreshLabel(_ seconds: Int) -> String {
@@ -1033,34 +1070,144 @@ final class AppController: NSObject, NSApplicationDelegate {
         return "\(prefix)…"
     }
 
-    private func addClaudeSwitcherSection(to menu: NSMenu, accounts: [ClaudeSwitcherAccount]) {
-        menu.addItem(self.disabledItem("Claude accounts in Pi"))
-        guard !accounts.isEmpty else {
-            menu.addItem(self.disabledItem("No accounts. Add one with: claude-account add <email>"))
-            return
-        }
-        let now = Date()
-        for account in accounts {
-            menu.addItem(.separator())
-            menu.addItem(self.disabledItem(account.isActive ? "\(account.email) — active" : account.email))
-            guard let usage = account.usage else {
-                menu.addItem(self.disabledItem("No usage seen yet. Use this account in Pi to record it."))
-                continue
-            }
-            for (title, window) in [("5h", usage.fiveHour), ("Weekly", usage.weekly)] {
-                guard let window else { continue }
-                if let resetAt = window.resetAt, resetAt <= now {
-                    menu.addItem(self.disabledItem("\(title): reset since last seen"))
+    private func claudeOverview(snapshot: AppSnapshot, now: Date) -> [UsageOverviewSection] {
+        let switcher = ClaudeSwitcherUsageReader.read(central: self.claudeCentral.usage) ?? []
+        // Pi only identifies readings by email; a tracked profile with that email can
+        // belong to a different organization. Preserve both sources rather than merging them.
+        var sections: [UsageOverviewSection] = []
+        if !snapshot.claudeAccounts.isEmpty || switcher.isEmpty {
+            let rows = snapshot.claudeAccounts.map { account in
+                let cells = if let reading = account.codeUsage?.usage {
+                    [UsageOverviewQuota.cell(reading.fiveHour), UsageOverviewQuota.cell(reading.weekly)]
                 } else {
-                    menu.addItem(self.disabledItem("\(title) remaining: \(Formatting.percent(window.remainingPercent)) (resets in \(Formatting.relativeReset(window.resetAt)))"))
+                    [UsageOverviewQuota.cell(account.quota?.fiveHour, now: now), UsageOverviewQuota.cell(account.quota?.weekly, now: now)]
                 }
+                let status = if account.quotaError != nil { "Unavailable" }
+                    else if cells.allSatisfy({ $0.value == "—" }) { "No quota yet" }
+                    else { nil as String? }
+                return UsageOverviewRow(id: account.id.uuidString, title: account.label,
+                    cells: status == nil ? cells : [], status: status) { [weak self] in
+                        let menu = NSMenu(title: account.label)
+                        self?.addClaudeAccountDetails(to: menu, account: account)
+                        return menu
+                    }
             }
-            menu.addItem(self.disabledItem("Last seen in Pi: \(Formatting.lastSeen(usage.capturedAt, now: now))"))
+            let empty = UsageOverviewRow(id: "setup", title: "Tracked accounts", status: "Setup needed") { [weak self] in
+                let menu = NSMenu(title: "Claude setup")
+                guard let self else { return menu }
+                menu.addItem(self.disabledItem("Track a Claude Code login, or use a Claude account in Pi."))
+                let add = NSMenuItem(title: "Track default Claude Code login…", action: #selector(self.trackDefaultClaudeAccount), keyEquivalent: "")
+                add.target = self
+                add.isEnabled = self.claudeLoginTask == nil && !self.state.isCodexAccountOperationInProgress
+                menu.addItem(add)
+                return menu
+            }
+            sections.append(.init(id: "claude", title: "Claude", columns: ["5h", "Week"], rows: rows.isEmpty ? [empty] : rows))
         }
-        if let error = self.claudeCentral.error {
+        if !switcher.isEmpty {
+            let labels = UsageOverviewQuota.claudeLabels(emails: switcher.map(\.email))
+            let rows = switcher.map { account in
+                let cells = account.usage.map { [UsageOverviewQuota.cell($0.fiveHour, now: now),
+                                                 UsageOverviewQuota.cell($0.weekly, now: now)] } ?? []
+                return UsageOverviewRow(id: account.email, title: labels[account.email] ?? account.email, active: account.isActive,
+                    cells: cells, status: account.usage == nil ? "Not seen in Pi" : nil) { [weak self] in
+                        let menu = NSMenu(title: "Claude in Pi")
+                        guard let self else { return menu }
+                        menu.addItem(self.disabledItem(account.email))
+                        if account.isActive { menu.addItem(self.disabledItem("✓ Active in Pi")) }
+                        if let usage = account.usage {
+                            self.addQuotaDetail("5h", window: usage.fiveHour, to: menu)
+                            self.addQuotaDetail("Weekly", window: usage.weekly, to: menu)
+                            menu.addItem(self.disabledItem("Last seen in Pi: \(Formatting.lastSeen(usage.capturedAt))"))
+                        } else {
+                            menu.addItem(self.disabledItem("No usage seen yet. Use this account in Pi to record it."))
+                        }
+                        return menu
+                    }
+            }
+            sections.append(.init(id: "claude-pi", title: "Claude in Pi", columns: ["5h", "Week"], rows: rows))
+        }
+        return sections
+    }
+
+    private func antigravityOverview(now: Date) -> UsageOverviewSection {
+        let enabled = self.state.currentConfig.antigravityEnabled
+        let buckets = self.antigravitySnapshot?.buckets ?? []
+        let bucket = UsageOverviewQuota.tightestGeminiBucket(buckets, now: now)
+        var cells: [UsageOverviewCell] = []
+        if let bucket {
+            var cell = UsageOverviewQuota.cell(remaining: bucket.remainingPercent, resetAt: bucket.resetAt, now: now)
+            cell.menuBarPrefix = ["5h": "S", "weekly": "W", "monthly": "M"][bucket.window.lowercased()]
+            cell.caption = "\(bucket.group) · \(UsageOverviewQuota.geminiWindowLabel(bucket.window))"
+            cells = [cell]
+        }
+        let status: String? = if !enabled { "Not connected" }
+            else if bucket != nil { nil }
+            else if self.antigravityRefreshTask != nil { "Checking…" }
+            else if self.antigravityError != nil { "Unavailable" }
+            else if !buckets.isEmpty { "Reset passed" }
+            else { "No quota reported" }
+        let row = UsageOverviewRow(id: "google", title: "Google account", cells: cells, status: status) { [weak self] in
+            let menu = NSMenu(title: "Gemini via Antigravity")
+            guard let self else { return menu }
+            menu.addItem(self.disabledItem("Gemini quotas for the active Antigravity CLI login"))
+            if let snapshot = self.antigravitySnapshot {
+                for bucket in snapshot.buckets {
+                    let cell = UsageOverviewQuota.cell(remaining: bucket.remainingPercent, resetAt: bucket.resetAt, now: Date())
+                    let reset = cell.reset.map { " (resets in \($0))" } ?? ""
+                    menu.addItem(self.disabledItem(self.truncated("\(bucket.group) — \(bucket.name): \(cell.value)\(reset)", limit: 120)))
+                }
+                if snapshot.buckets.isEmpty { menu.addItem(self.disabledItem("No Gemini percentage limits reported by the CLI.")) }
+                menu.addItem(self.disabledItem("Last checked: \(Formatting.lastSeen(snapshot.updatedAt))"))
+            } else if let error = self.antigravityError {
+                menu.addItem(self.disabledItem(error))
+            }
             menu.addItem(.separator())
-            menu.addItem(self.disabledItem("Other Macs' readings unavailable: \(self.truncated(error, limit: 80))"))
+            let action = enabled ? #selector(self.refreshAntigravityNow) : #selector(self.toggleAntigravityEnabled)
+            let check = NSMenuItem(title: enabled ? "Check Gemini now" : "Enable Gemini quota checks", action: action, keyEquivalent: "")
+            check.target = self
+            check.isEnabled = self.antigravityRefreshTask == nil
+            menu.addItem(check)
+            let docs = NSMenuItem(title: "Antigravity CLI quota documentation…", action: #selector(self.showAntigravityDocs), keyEquivalent: "")
+            docs.target = self
+            menu.addItem(docs)
+            return menu
         }
+        return .init(id: "antigravity", title: "Gemini · Antigravity", columns: [], rows: [row])
+    }
+
+    private func startAntigravityRefresh(force: Bool) {
+        guard self.state.currentConfig.antigravityEnabled, self.antigravityRefreshTask == nil else { return }
+        if !force, let lastAttempt = self.antigravityLastAttempt, Date().timeIntervalSince(lastAttempt) < 300 { return }
+        self.antigravityLastAttempt = Date()
+        // The active CLI login may have changed since the last successful check.
+        self.antigravitySnapshot = nil
+        self.antigravityError = nil
+        self.antigravityRefreshTask = Task(priority: .utility) { [weak self] in
+            do {
+                let snapshot = try await AntigravityUsageFetcher().fetch()
+                guard let self, !Task.isCancelled else { return }
+                self.antigravitySnapshot = snapshot
+                self.antigravityError = nil
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                // The CLI does not identify the account. Never reuse a failed check's old reading
+                // after the user may have switched Google accounts.
+                self.antigravitySnapshot = nil
+                self.antigravityError = error.localizedDescription
+            }
+            guard let self else { return }
+            self.antigravityRefreshTask = nil
+            self.rebuildMenu()
+        }
+        self.rebuildMenu()
+    }
+
+    private func addQuotaDetail(_ label: String, window: RateWindow?, to menu: NSMenu) {
+        guard let window else { return }
+        let cell = UsageOverviewQuota.cell(window, now: Date())
+        let reset = cell.reset.map { " (resets in \($0))" } ?? ""
+        menu.addItem(self.disabledItem("\(label): \(cell.value)\(reset)"))
     }
 
     private func disabledItem(_ title: String) -> NSMenuItem {
@@ -1096,29 +1243,23 @@ final class AppController: NSObject, NSApplicationDelegate {
         return item
     }
 
-    private func updateStatusTitle(snapshot: AppSnapshot) {
-        let codexSession = snapshot.codex?.session.map { Int($0.remainingPercent.rounded()) }
-        let codexSessionResetAt = snapshot.codex?.session?.resetAt
-        let codexWeekly = snapshot.codex?.weekly.map { Int($0.remainingPercent.rounded()) }
-        let codexWeeklyResetAt = snapshot.codex?.weekly?.resetAt
-
-        let goSession = snapshot.openCode?.limits?.fiveHour.map { Int($0.remainingPercent.rounded()) }
-        let goSessionResetAt = snapshot.openCode?.limits?.fiveHour?.resetAt
-        let goWeekly = snapshot.openCode?.limits?.weekly.map { Int($0.remainingPercent.rounded()) }
-        let goWeeklyResetAt = snapshot.openCode?.limits?.weekly?.resetAt
-
+    private func updateStatusTitle() {
         guard let button = self.statusItem.button else { return }
-
-        if let image = StatusIconText.makeStackedImage(
-            codexSession: codexSession,
-            codexSessionResetAt: codexSessionResetAt,
-            codexWeekly: codexWeekly,
-            codexWeeklyResetAt: codexWeeklyResetAt,
-            openCodeSession: goSession,
-            openCodeSessionResetAt: goSessionResetAt,
-            openCodeWeekly: goWeekly,
-            openCodeWeeklyResetAt: goWeeklyResetAt
-        ) {
+        let now = Date()
+        var shown: (section: String, title: String, cells: [UsageOverviewCell])?
+        for section in self.overviewSections(now: now) {
+            if let row = section.rows.first(where: \.inMenuBar) {
+                shown = (section.id, "\(section.title) — \(row.title)", row.cells)
+            }
+        }
+        // Pi's own Codex login has no account row when no managed accounts are configured.
+        if shown == nil, let codex = self.state.snapshot.codex {
+            shown = ("codex", "Codex", [UsageOverviewQuota.cell(codex.session, now: now), UsageOverviewQuota.cell(codex.weekly, now: now)])
+        }
+        let lines = shown.map { StatusIconText.lines(for: $0.cells, now: now) }
+        button.toolTip = shown?.title
+        button.setAccessibilityValue(shown.map { "\($0.title), \(lines?.top ?? ""), \(lines?.bottom ?? "")" })
+        if let shown, let lines, let image = StatusIconText.makeImage(sectionID: shown.section, lines: lines) {
             button.image = image
             button.imagePosition = .imageOnly
             button.title = ""
@@ -1611,6 +1752,28 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func toggleAntigravityEnabled() {
+        self.applyConfigMutation({ $0.antigravityEnabled.toggle() }, refresh: false)
+        if self.state.currentConfig.antigravityEnabled {
+            self.startAntigravityRefresh(force: true)
+        } else {
+            self.antigravityRefreshTask?.cancel()
+            self.antigravityRefreshTask = nil
+            self.antigravityLastAttempt = nil
+            self.antigravitySnapshot = nil
+            self.antigravityError = nil
+            self.rebuildMenu()
+        }
+    }
+
+    @objc private func refreshAntigravityNow() {
+        self.startAntigravityRefresh(force: true)
+    }
+
+    @objc private func showAntigravityDocs() {
+        NSWorkspace.shared.open(URL(string: "https://antigravity.google/docs/cli/commands/usage/")!)
+    }
+
     @objc private func toggleOpenCodeEnabled() {
         self.applyConfigMutation { $0.openCodeEnabled.toggle() }
     }
@@ -1661,67 +1824,6 @@ final class AppController: NSObject, NSApplicationDelegate {
     @objc private func clearPiSessionsDirectory() {
         self.applyConfigMutation {
             $0.piSessionsDirectory = nil
-        }
-    }
-
-    @objc private func importOpenCodeCookieFromBrowser() {
-        do {
-            let session = try OpenCodeCookieAutoImporter.importSession()
-            self.applyConfigMutation {
-                $0.openCodeCookieHeader = session.cookieHeader
-            }
-            self.showAlert(
-                title: "OpenCode cookie imported",
-                message: "Imported from \(session.sourceLabel)."
-            )
-        } catch {
-            self.showAlert(
-                title: "Could not import OpenCode cookie",
-                message: error.localizedDescription,
-                style: .warning
-            )
-        }
-    }
-
-    @objc private func setOpenCodeCookie() {
-        let current = self.state.currentConfig.openCodeCookieHeader ?? ""
-        guard let value = self.promptForValue(
-            title: "OpenCode Cookie",
-            message: "Paste your Cookie header value (example: auth=...)",
-            defaultValue: current,
-            placeholder: "auth=..."
-        ) else { return }
-
-        let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.applyConfigMutation {
-            $0.openCodeCookieHeader = normalized.isEmpty ? nil : normalized
-        }
-    }
-
-    @objc private func clearOpenCodeCookie() {
-        self.applyConfigMutation {
-            $0.openCodeCookieHeader = nil
-        }
-    }
-
-    @objc private func setOpenCodeWorkspace() {
-        let current = self.state.currentConfig.openCodeWorkspaceID ?? ""
-        guard let value = self.promptForValue(
-            title: "OpenCode Workspace ID",
-            message: "Set wrk_... to pin a workspace, or leave empty for auto-detect.",
-            defaultValue: current,
-            placeholder: "wrk_..."
-        ) else { return }
-
-        let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.applyConfigMutation {
-            $0.openCodeWorkspaceID = normalized.isEmpty ? nil : normalized
-        }
-    }
-
-    @objc private func clearOpenCodeWorkspace() {
-        self.applyConfigMutation {
-            $0.openCodeWorkspaceID = nil
         }
     }
 

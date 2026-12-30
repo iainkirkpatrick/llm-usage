@@ -139,7 +139,9 @@ final class AppState {
     private let managedHomeStore: ManagedCodexHomeStore
     private let piCodexHandoff: PiCodexCredentialHandoff
     private let pendingCodexResetStore: PendingCodexResetRedemptionStore
-    private let openCodeFetcher = OpenCodeGoFetcher()
+    private let openCodeFetcher: any OpenCodeUsageFetching
+    private var openCodeRevision = 0
+    private static let openCodeErrorPrefix = "OpenCode Go: "
     private let piFetcher = PiSessionsFetcher()
     private var config: AppConfig
     private let logInfo: (String) -> Void
@@ -150,6 +152,7 @@ final class AppState {
         codexFetcher: any CodexUsageFetching = CodexNodeBridge(),
         claudeFetcher: ClaudeUsageFetcher = ClaudeUsageFetcher(),
         claudeCodeFetcher: any ClaudeCodeUsageFetching = ClaudeCodeUsageFetcher(),
+        openCodeFetcher: any OpenCodeUsageFetching = OpenCodeGoFetcher(),
         configSaver: @escaping (AppConfig) -> Bool = ConfigStore.save,
         claudeSessionsReader: @escaping @Sendable (ClaudeAccountProfile) throws -> ClaudeLocalUsage = { try ClaudeSessionsFetcher().fetch(profile: $0) },
         claudeRecovery: ClaudeCredentialRecovery = ClaudeCredentialRecovery(),
@@ -165,6 +168,7 @@ final class AppState {
         self.codexFetcher = codexFetcher
         self.claudeFetcher = claudeFetcher
         self.claudeCodeFetcher = claudeCodeFetcher
+        self.openCodeFetcher = openCodeFetcher
         self.configSaver = configSaver
         self.claudeSessionsReader = claudeSessionsReader
         self.claudeRecovery = claudeRecovery
@@ -246,7 +250,7 @@ final class AppState {
         let changed = self.config.claudeUsageSource != config.claudeUsageSource
             || self.config.claudeEnabled != config.claudeEnabled
             || self.config.claudeAccounts != config.claudeAccounts
-        self.config = config
+        self.applyConfigInvalidatingOpenCode(config)
         if changed {
             self.claudeRevision += 1
             self.applyClaudeAccountListToSnapshot(clearQuota: true)
@@ -256,7 +260,7 @@ final class AppState {
 
     func reloadConfig() {
         let prior = self.config
-        self.config = ConfigStore.load()
+        self.applyConfigInvalidatingOpenCode(ConfigStore.load())
         let changed = prior.claudeUsageSource != self.config.claudeUsageSource
             || prior.claudeEnabled != self.config.claudeEnabled || prior.claudeAccounts != self.config.claudeAccounts
         if changed { self.claudeRevision += 1 }
@@ -270,6 +274,21 @@ final class AppState {
         self.observePiAccount()
         self.applyPrimaryCodexSelectionToSnapshot()
         self.applyClaudeAccountListToSnapshot(clearQuota: changed)
+    }
+
+    private func applyConfigInvalidatingOpenCode(_ config: AppConfig) {
+        let changed = self.config.openCodeEnabled != config.openCodeEnabled
+        self.config = config
+        guard changed else { return }
+        self.openCodeRevision += 1
+        self.snapshot = AppSnapshot(
+            codex: self.snapshot.codex,
+            codexAccounts: self.snapshot.codexAccounts,
+            claudeAccounts: self.snapshot.claudeAccounts,
+            openCode: nil,
+            pi: self.snapshot.pi,
+            errors: self.snapshot.errors.filter { !$0.hasPrefix(Self.openCodeErrorPrefix) },
+            updatedAt: self.snapshot.updatedAt)
     }
 
     private func normalizePrimaryCodexAccount() {
@@ -775,18 +794,7 @@ final class AppState {
             }
         }
 
-        if self.config.openCodeEnabled {
-            do {
-                openCodeResult = try await self.openCodeFetcher.fetch(
-                    cookieHeader: self.config.openCodeCookieHeader,
-                    workspaceID: self.config.openCodeWorkspaceID)
-                self.logInfo("OpenCode refresh succeeded: workspace=\(openCodeResult?.workspaceID ?? "unknown") rows=\(openCodeResult?.rows.count ?? 0)")
-            } catch {
-                let message = "OpenCode Go: \(error.localizedDescription)"
-                errors.append(message)
-                self.logError(message)
-            }
-        }
+        let openCodeErrorIndex = errors.count
 
         if self.config.piEnabled {
             do {
@@ -818,8 +826,8 @@ final class AppState {
         }
 
         var claudeAccounts: [ClaudeAccountSnapshot] = []
+        let revision = self.claudeRevision
         if self.config.claudeEnabled {
-            let revision = self.claudeRevision
             let profiles = self.config.claudeUsageSource == .claudeCode
                 ? self.config.claudeAccounts.map(self.claudeCodeRoutingProfile) : self.config.claudeAccounts
             if self.config.claudeUsageSource == .claudeCode {
@@ -834,7 +842,26 @@ final class AppState {
                     claudeAccounts.append(await self.fetchClaudeAccount(profile: profile, allowKeychainPrompt: false, defaultObservation: observation))
                 }
             }
-            if revision != self.claudeRevision { claudeAccounts = self.snapshot.claudeAccounts }
+        }
+
+        // Only retry OpenCode when it is switched off and on mid-request, with no further awaits before publishing.
+        var openCodeError: String?
+        while self.config.openCodeEnabled {
+            let openCodeRevision = self.openCodeRevision
+            do {
+                let result = try await self.openCodeFetcher.fetch()
+                guard openCodeRevision == self.openCodeRevision else { continue }
+                openCodeResult = result
+            } catch {
+                guard openCodeRevision == self.openCodeRevision else { continue }
+                openCodeError = Self.openCodeErrorPrefix + error.localizedDescription
+            }
+            break
+        }
+        if let openCodeError { errors.insert(openCodeError, at: openCodeErrorIndex) }
+
+        if revision != self.claudeRevision { claudeAccounts = self.snapshot.claudeAccounts }
+        if self.config.claudeEnabled {
             for account in claudeAccounts {
                 if let error = account.quotaError { errors.append("Claude \(account.label): \(error)") }
                 if let error = account.localError { errors.append("Claude \(account.label) local logs: \(error)") }
@@ -859,6 +886,11 @@ final class AppState {
             self.codexResetRefreshRequired.insert(pending.accountID)
         }
 
+        if let openCodeResult {
+            self.logInfo("OpenCode refresh succeeded: key=\(openCodeResult.source)")
+        } else if let openCodeError {
+            self.logError(openCodeError)
+        }
         if errors.isEmpty {
             self.logInfo("Refresh completed without errors")
         } else {

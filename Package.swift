@@ -12,7 +12,7 @@ let package = Package(
             name: "LLMUsageBar",
             path: "Sources/LLMUsageBar",
             resources: [.process("Resources")],
-            linkerSettings: [.linkedLibrary("sqlite3"), .linkedFramework("Security")]
+            linkerSettings: [.linkedFramework("Security")]
         ),
         .testTarget(name: "LLMUsageBarTests", dependencies: ["LLMUsageBar"]),
     ]
